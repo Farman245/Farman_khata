@@ -209,10 +209,34 @@
 
     // Pakistan date (UTC date is a day behind in early-morning PKT)
     const todayPKT = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' });
-    const waLink = (phone, msg) => {
+    // WhatsApp Business first (Farmanullah, 23 Dec 2026): every message
+    // button opens WhatsApp Business (com.whatsapp.w4b) with the message
+    // prefilled. Sending stays in his hands — nothing is auto-sent.
+    const waNumber = (phone) => {
       let n = String(phone || '').replace(/[^0-9]/g, '');
       if (n.startsWith('0')) n = '92' + n.slice(1);
-      return 'https://wa.me/' + n + '?text=' + encodeURIComponent(msg);
+      return n;
+    };
+    const waLink = (phone, msg) => 'https://wa.me/' + waNumber(phone) + '?text=' + encodeURIComponent(msg);
+    const openWhatsApp = (phone, msg) => {
+      const n = waNumber(phone);
+      if (!n) return;
+      // Inside the Android app: native bridge targets WhatsApp Business,
+      // falling back to personal WhatsApp, then plain wa.me.
+      if (window.AndroidBridge && window.AndroidBridge.openWhatsAppBusiness) {
+        window.AndroidBridge.openWhatsAppBusiness(n, msg);
+        return;
+      }
+      const fallback = waLink(phone, msg);
+      // Android browser: intent URL pinned to WhatsApp Business package,
+      // with wa.me as the browser fallback if Business is not installed.
+      if (/Android/i.test((navigator && navigator.userAgent) || '')) {
+        window.location.href = 'intent://send?phone=' + n + '&text=' + encodeURIComponent(msg)
+          + '#Intent;scheme=whatsapp;package=com.whatsapp.w4b;S.browser_fallback_url='
+          + encodeURIComponent(fallback) + ';end';
+        return;
+      }
+      window.open(fallback, '_blank', 'noopener');
     };
     const saveTextFile = (fileName, text, type) => {
       if (window.AndroidBridge && window.AndroidBridge.saveTextFile) { window.AndroidBridge.saveTextFile(text, fileName); return; }
@@ -1302,7 +1326,7 @@
       };
       const reminderMsg = (name, bal, custId) => 'السلام علیکم ' + name + ' صاحب!\n' + storeProfile.storeName + ' کی طرف سے ادائیگی کی یاد دہانی ہے۔\nآپ کے کھاتے میں ' + bal.toLocaleString() + ' روپے بقایا ہیں۔\n' + reminderTimeLine(custId) + '\nبراہ کرم یہ رقم آج ہی ادا کر دیں۔ اگر پوری رقم آج ممکن نہ ہو تو آج کچھ رقم بھیج کر باقی ادائیگی کی پکی تاریخ بتا دیں۔\nکاروبار کی روانی کے لیے آپ کی بروقت ادائیگی بہت ضروری ہے۔ ادائیگی کر کے رسید یا اسکرین شاٹ بھیج دیں۔\nشکریہ\n— ' + storeProfile.storeName;
       // WhatsApp receipt for one entry (customer وصولی/بل, supplier ادائیگی/بل).
-      // wa.me link only — sending stays in his hands, nothing is auto-sent.
+      // Opens in WhatsApp Business (see openWhatsApp) — sending stays in his hands, nothing is auto-sent.
       const shopPhoneLine = () => String(storeProfile.phone || '03065378112').replace(/[^0-9]/g, '') || '03065378112';
       const receiptBalLine = (kind, bal) => {
         const amt = Math.abs(bal).toLocaleString();
@@ -1331,7 +1355,7 @@
       };
       const waPhoneSvg = (<svg viewBox="0 0 24 24" width="15" height="15" fill="#ffffff" aria-hidden="true"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg>);
       const waReceiptBtn = (kind, party, entry, balAfter) => party.phone ? (
-        <a className="wa-icon-btn" target="_blank" rel="noreferrer" title="واٹس ایپ پر رسید بھیجیں" aria-label="واٹس ایپ پر رسید بھیجیں" href={waLink(party.phone, receiptMsg(kind, party, entry, balAfter))}>{waPhoneSvg}</a>
+        <button type="button" className="wa-icon-btn" title="واٹس ایپ بزنس پر رسید بھیجیں" aria-label="واٹس ایپ بزنس پر رسید بھیجیں" onClick={()=>openWhatsApp(party.phone, receiptMsg(kind, party, entry, balAfter))}>{waPhoneSvg}</button>
       ) : (
         <button className="wa-icon-btn wa-icon-off" title="واٹس ایپ نمبر شامل کریں" aria-label="واٹس ایپ نمبر شامل کریں" onClick={()=>setModal({type:'editName', col:kind, item:party})}>{waPhoneSvg}</button>
       );
@@ -1686,10 +1710,10 @@
                 <button className="btn btn-red" style={{flex:1}} onClick={()=>{ const f = dialog.onOk; setDialog(null); f(); }}>جی ہاں</button>
                 <button className="btn btn-gray" style={{flex:1}} onClick={()=>setDialog(null)}>نہیں</button>
               </div>
-            ) : (dialog.waHref || dialog.onAddPhone) ? (
+            ) : (dialog.waPhone || dialog.onAddPhone) ? (
               <div>
-                {dialog.waHref ? (
-                  <a className="btn wa-btn" style={{width:'100%', textAlign:'center', boxSizing:'border-box'}} target="_blank" rel="noreferrer" href={dialog.waHref} onClick={()=>setDialog(null)}>واٹس ایپ پر رسید بھیجیں</a>
+                {dialog.waPhone ? (
+                  <button type="button" className="btn wa-btn" style={{width:'100%', textAlign:'center', boxSizing:'border-box'}} onClick={()=>{ const ph = dialog.waPhone, m = dialog.waMsg; setDialog(null); openWhatsApp(ph, m); }}>واٹس ایپ بزنس پر رسید بھیجیں</button>
                 ) : (
                   <button className="btn btn-gray" style={{width:'100%'}} onClick={()=>{ const f = dialog.onAddPhone; setDialog(null); f(); }}>واٹس ایپ نمبر شامل کریں</button>
                 )}
@@ -1866,7 +1890,7 @@
                                   <div style={{fontSize:'13px', color:'#555'}}>{c.phone ? c.phone : 'نمبر موجود نہیں'}</div>
                                   <div style={{display:'flex', gap:'6px', marginTop:'6px'}}>
                                     {c.phone ? (
-                                      <a className="btn wa-btn" style={{flex:1, textAlign:'center', boxSizing:'border-box'}} target="_blank" rel="noreferrer" href={waLink(c.phone, reminderMsg(c.name, bal, c.id))}>واٹس ایپ یاددہانی</a>
+                                      <button type="button" className="btn wa-btn" style={{flex:1, textAlign:'center', boxSizing:'border-box'}} onClick={()=>openWhatsApp(c.phone, reminderMsg(c.name, bal, c.id))}>واٹس ایپ بزنس یاددہانی</button>
                                     ) : (
                                       <button className="btn btn-gray" style={{flex:1}} onClick={()=>setViewingCust(c)}>نمبر شامل کریں</button>
                                     )}
@@ -1925,7 +1949,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.10 (v1.10)</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.11 (v1.11)</p>
                       </div>
                     )}
 
@@ -2281,7 +2305,7 @@
                     </div>
 
                     {viewingCust.phone ? (
-                      <a className="btn wa-btn no-print" style={{width:'100%', marginTop:'10px', textAlign:'center', boxSizing:'border-box'}} target="_blank" rel="noreferrer" href={waLink(viewingCust.phone, reminderMsg(viewingCust.name, custBal, viewingCust.id))}>واٹس ایپ پر ادائیگی کا مطالبہ بھیجیں</a>
+                      <button type="button" className="btn wa-btn no-print" style={{width:'100%', marginTop:'10px', textAlign:'center', boxSizing:'border-box'}} onClick={()=>openWhatsApp(viewingCust.phone, reminderMsg(viewingCust.name, custBal, viewingCust.id))}>واٹس ایپ بزنس پر ادائیگی کا مطالبہ بھیجیں</button>
                     ) : (
                       <button className="btn btn-gray no-print" style={{width:'100%', marginTop:'10px'}} onClick={()=>setModal({type:'editName', col:'customer', item:viewingCust})}>واٹس ایپ نمبر شامل کریں</button>
                     )}
@@ -2553,7 +2577,7 @@
                         const balAfter = (isCust ? custBal : supBal) + (eType==='bill' ? a : -a);
                         const label = eType==='bill' ? 'بل' : (isCust ? 'وصولی' : 'ادائیگی');
                         setModal(null);
-                        if(party.phone) setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter), waHref: waLink(party.phone, receiptMsg(isCust ? 'customer' : 'supplier', party, entry, balAfter)) });
+                        if(party.phone) setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter), waPhone: party.phone, waMsg: receiptMsg(isCust ? 'customer' : 'supplier', party, entry, balAfter) });
                         else setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter) + '\nاس پارٹی کا واٹس ایپ نمبر درج نہیں ہے، رسید بھیجنے کے لیے نمبر شامل کریں۔', onAddPhone: () => setModal({type:'editName', col: isCust ? 'customer' : 'supplier', item: party}) });
                         return;
                       }
