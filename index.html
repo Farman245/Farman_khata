@@ -12,12 +12,12 @@
   <link href="https://fonts.googleapis.com/css2?family=Noto+Nastaliq+Urdu:wght@400;600;700&display=swap" rel="stylesheet">
   <meta name="theme-color" content="#e63b2e">
   
-  <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
-  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
-  <script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-auth-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore-compat.js"></script>
+  <script src="vendor/react.production.min.js"></script>
+  <script src="vendor/react-dom.production.min.js"></script>
+  <script src="vendor/babel.min.js"></script>
+  <script src="vendor/firebase-app-compat.js"></script>
+  <script src="vendor/firebase-auth-compat.js"></script>
+  <script src="vendor/firebase-firestore-compat.js"></script>
 
   <style>
     body { margin: 0; background: #f4f5f7; font-family: "Jameel Noori Nastaleeq", "Noto Nastaliq Urdu", Tahoma, sans-serif; direction: rtl; line-height: 1.9; font-size: 15px; }
@@ -31,6 +31,12 @@
     .print-head { display: none; }
     .header { background: #e63b2e; color: white; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; }
     .header .shop-phone { font-size: 12px; line-height: 1.4; direction: ltr; text-align: right; }
+    .net-banner { padding: 6px 10px; text-align: center; font-weight: bold; font-size: 13.5px; line-height: 1.9; }
+    .net-offline { background: #fef3c7; color: #92400e; border-bottom: 1px solid #f59e0b; }
+    .net-syncing { background: #dbeafe; color: #1e40af; border-bottom: 1px solid #60a5fa; }
+    .net-saved { background: #dcfce7; color: #166534; border-bottom: 1px solid #4ade80; }
+    .net-conflict { background: #fee2e2; color: #991b1b; border-bottom: 1px solid #f87171; }
+    .net-banner button { font-family: inherit; font-weight: bold; margin-inline-start: 8px; padding: 2px 12px; border-radius: 999px; border: 1px solid currentColor; background: #ffffff; color: inherit; cursor: pointer; }
     
     .tab-bar { 
       display: flex; 
@@ -199,6 +205,74 @@
 </head>
 <body>
   <div id="root"><div style="text-align:center; padding:50px 20px;"><h2>ڈیجیٹل کھاتہ</h2><p>لوڈ ہو رہا ہے… اگر دیر لگے تو انٹرنیٹ چیک کر کے صفحہ دوبارہ کھولیں۔</p></div></div>
+
+  <script>
+    // ---- v1.12 offline helpers (pure functions, no Firebase) ----
+    // The whole khata is ONE Firestore document, so offline safety needs a
+    // three-way merge: base = record as last seen from the server,
+    // local = this phone (with offline changes), server = current server
+    // copy (may hold changes from the second phone). Additions from both
+    // sides survive; deletions apply only when the other side did not edit
+    // the same item; both-sides edits keep this phone's copy and are
+    // counted as conflicts so the app can tell the user, never silently.
+    window.KhataOffline = (function () {
+      var FIELDS = ['suppliers','stock','ledger','stockHistory','customers','customerLedger','capitalAccounts','capitalLedger','cashLedger','drawings'];
+      var clone = function (x) { return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); };
+      var eq = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
+      var keyOf = function (x) { return (x && x.id !== undefined && x.id !== null) ? 'id:' + x.id : 'json:' + JSON.stringify(x); };
+      var revOf = function (d) { return (d && d._meta && typeof d._meta.rev === 'number') ? d._meta.rev : 0; };
+      var docHasRecords = function (d) { return !!d && FIELDS.some(function (f) { return Array.isArray(d[f]) && d[f].length > 0; }); };
+      function mergeArray(serverArr, localArr, baseArr) {
+        var conflicts = 0;
+        var base = {}, server = {}, local = {};
+        (baseArr || []).forEach(function (x) { base[keyOf(x)] = x; });
+        (serverArr || []).forEach(function (x) { server[keyOf(x)] = x; });
+        (localArr || []).forEach(function (x) { local[keyOf(x)] = x; });
+        var out = [], seen = {};
+        // This phone's order first (entries are newest-first).
+        (localArr || []).forEach(function (x) {
+          var k = keyOf(x); if (seen[k]) return; seen[k] = 1;
+          if (!(k in base)) { out.push(clone(x)); return; }            // added here
+          if (!(k in server)) {                                        // deleted on server
+            if (eq(x, base[k])) return;                                // unchanged here: deletion stands
+            conflicts++; out.push(clone(x)); return;                   // edited here: keep, tell user
+          }
+          if (eq(x, base[k])) { out.push(clone(server[k])); return; }  // only server edited
+          if (eq(server[k], base[k]) || eq(server[k], x)) { out.push(clone(x)); return; }
+          conflicts++; out.push(clone(x));                             // both edited: keep this phone's
+        });
+        // Server-only items: additions from the other phone, or items this
+        // phone deleted. A local deletion stands only if server did not edit.
+        var serverOnly = [];
+        (serverArr || []).forEach(function (x) {
+          var k = keyOf(x); if (seen[k]) return; seen[k] = 1;
+          if (!(k in base)) { serverOnly.push(clone(x)); return; }     // added on other phone
+          if (eq(x, base[k])) return;                                  // deleted here, unchanged there
+          conflicts++; serverOnly.push(clone(x));                      // deleted here, edited there: keep
+        });
+        return { items: serverOnly.concat(out), conflicts: conflicts };
+      }
+      function mergeValue(serverV, localV, baseV) {
+        if (eq(localV, baseV)) return { value: clone(serverV), conflicts: 0 };
+        if (eq(serverV, baseV) || eq(serverV, localV)) return { value: clone(localV), conflicts: 0 };
+        return { value: clone(localV), conflicts: 1 };
+      }
+      function mergeRecords(server, local, base) {
+        server = server || {}; local = local || {}; base = base || {};
+        var data = {}, conflicts = 0;
+        FIELDS.forEach(function (f) {
+          var r = mergeArray(server[f], local[f], base[f]);
+          data[f] = r.items; conflicts += r.conflicts;
+        });
+        var pr = mergeValue(server.profile, local.profile, base.profile);
+        data.profile = pr.value; conflicts += pr.conflicts;
+        var rr = mergeValue(server.reminderState, local.reminderState, base.reminderState);
+        data.reminderState = rr.value; conflicts += rr.conflicts;
+        return { data: data, conflicts: conflicts };
+      }
+      return { FIELDS: FIELDS, clone: clone, eq: eq, revOf: revOf, docHasRecords: docHasRecords, mergeRecords: mergeRecords };
+    })();
+  </script>
   <script type="text/babel">
     const firebaseConfig = { apiKey: "AIzaSyCb7MQuMjkDuDGc0PXFK07xb8eN1_srbGU", authDomain: "farman-93e1d.firebaseapp.com", projectId: "farman-93e1d", storageBucket: "farman-93e1d.firebasestorage.app", messagingSenderId: "838060218283", appId: "1:838060218283:web:92df7394c10ea4212264ee" };
     if (!firebase.apps.length) { firebase.initializeApp(firebaseConfig); }
@@ -627,21 +701,106 @@
       const localHasRecordsRef = useRef(false);
       const markRecordReady = () => { recordReadyRef.current = true; setRecordReady(true); setLoading(false); };
       const [sortByBal, setSortByBal] = useState(false);
+      // v1.12 offline: status banner + queued offline changes.
+      // netState: 'online' | 'offline' | 'syncing' | 'saved' | 'conflict'
+      const [netState, setNetState] = useState(navigator.onLine ? 'online' : 'offline');
+      const [pendingCount, setPendingCount] = useState(0);
+      const userRef = useRef(null);
+      const baseRevRef = useRef(0);        // _meta.rev of last server copy applied
+      const baseDataRef = useRef(null);    // last server copy applied (merge base)
+      const pendingRef = useRef(null);     // {baseRev, baseData, data, changes, queuedAt}
+      const flushingRef = useRef(false);
+      const deviceIdRef = useRef((() => { try { let d = localStorage.getItem('khataDeviceId'); if (!d) { d = 'dev-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8); localStorage.setItem('khataDeviceId', d); } return d; } catch (e) { return 'dev-unknown'; } })());
+      const lsGet = (k) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch (e) { return null; } };
+      const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
+      const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
+      const mirrorKey = (uid) => 'khataMirrorV1_' + uid;
+      const pendingKey = (uid) => 'khataPendingV1_' + uid;
+      const saveMirror = (uid, rev, data) => { if (uid) lsSet(mirrorKey(uid), { savedAt: new Date().toISOString(), rev: rev, data: data }); };
+      const savePending = (uid) => {
+        if (!uid) return;
+        if (pendingRef.current) { lsSet(pendingKey(uid), pendingRef.current); setPendingCount(pendingRef.current.changes || 1); }
+        else { lsDel(pendingKey(uid)); setPendingCount(0); }
+      };
       const [dialog, setDialog] = useState(null);
       const showAlert = (msg) => setDialog({ msg, onOk: null });
       // Print buttons generate a real PDF file (see PDF builders below).
       const askConfirm = (msg, onOk) => setDialog({ msg, onOk });
 
+      const KO = window.KhataOffline;
+      const conflictAlertedRef = useRef(false);
+      const applyDocData = (d) => {
+        d = d || {};
+        setStoreProfile(d.profile || { storeName: 'نیو قاری ہوزری اسٹور', phone: '0306-5378112', address: 'فیصل آباد' });
+        setSuppliers(d.suppliers || []); setStock(d.stock || []); setLedger(d.ledger || []); setStockHistory(d.stockHistory || []); setCustomers(d.customers || []); setCustomerLedger(d.customerLedger || []); setCapitalAccounts(d.capitalAccounts || []); setCapitalLedger(d.capitalLedger || []); setCashLedger(d.cashLedger || []); setDrawings(Array.isArray(d.drawings) ? d.drawings : []);
+        setReminderState((d.reminderState && typeof d.reminderState === 'object' && d.reminderState.reminded && typeof d.reminderState.reminded === 'object' && !Array.isArray(d.reminderState.reminded)) ? d.reminderState : { roundStarted: null, reminded: {} });
+        localHasRecordsRef.current = KO.docHasRecords(d);
+      };
+      const conflictMsg = (n) => '⚠️ دوسرے فون پر بھی تبدیلی ہوئی تھی۔\nدونوں طرف کی انٹریاں محفوظ کر لی گئی ہیں، مگر ' + n + ' جگہ ایک ہی انٹری دونوں طرف بدلی گئی تھی — وہاں اس فون والی رکھی ہے۔ براہ کرم وہ کھاتہ چیک کر لیں۔';
+
+      // Write to the server inside a transaction. If the server copy moved
+      // on since our base (second phone), three-way merge instead of
+      // overwriting: additions from both sides survive.
+      const writeServer = (uid, localData, baseData, baseRev) => {
+        const docRef = db.collection('user_data').doc(uid);
+        return db.runTransaction(async (tx) => {
+          const snap = await tx.get(docRef);
+          const server = snap.exists ? snap.data() : {};
+          const sRev = KO.revOf(server);
+          let finalData = localData, conflicts = 0;
+          if (snap.exists && sRev !== baseRev) {
+            const m = KO.mergeRecords(server, localData, baseData || {});
+            finalData = m.data; conflicts = m.conflicts;
+          }
+          // Never let an empty/stale local state wipe a server record.
+          if (KO.docHasRecords(server) && !KO.docHasRecords(finalData) && !KO.docHasRecords(baseData)) {
+            throw new Error('empty-overwrite-blocked');
+          }
+          const rev = sRev + 1;
+          tx.set(docRef, Object.assign({}, finalData, { _meta: { rev: rev, updatedAt: new Date().toISOString(), deviceId: deviceIdRef.current } }), { merge: true });
+          return { data: finalData, rev: rev, conflicts: conflicts };
+        });
+      };
+
+      // Send queued offline changes when connectivity is back.
+      const flushPending = async () => {
+        const uid = userRef.current && userRef.current.uid;
+        if (!uid || !pendingRef.current || flushingRef.current) return;
+        if (!navigator.onLine) { setNetState('offline'); return; }
+        flushingRef.current = true;
+        setNetState('syncing'); setSaving(true);
+        try {
+          const pend = pendingRef.current;
+          const res = await writeServer(uid, pend.data, pend.baseData, pend.baseRev);
+          baseRevRef.current = res.rev;
+          baseDataRef.current = KO.clone(res.data);
+          if (pendingRef.current === pend) {
+            pendingRef.current = null;
+            applyDocData(res.data);
+          } else if (pendingRef.current) {
+            // More changes were made while syncing: keep them queued on
+            // top of the copy just written.
+            pendingRef.current = Object.assign({}, pendingRef.current, { baseRev: res.rev, baseData: KO.clone(res.data) });
+          }
+          saveMirror(uid, res.rev, pendingRef.current ? pendingRef.current.data : res.data);
+          savePending(uid);
+          setNetState('saved');
+          if (res.conflicts > 0) showAlert(conflictMsg(res.conflicts));
+          if (pendingRef.current) setTimeout(() => flushPending(), 300);
+        } catch (e) {
+          // Keep the queue intact; retry on next online/snapshot/manual tap.
+          setNetState(navigator.onLine ? 'conflict' : 'offline');
+        } finally {
+          flushingRef.current = false; setSaving(false);
+        }
+      };
+
       useEffect(() => {
         let unsubDoc = null;
-        const recordFields = ['suppliers', 'stock', 'ledger', 'stockHistory', 'customers', 'customerLedger', 'capitalAccounts', 'capitalLedger', 'cashLedger', 'drawings'];
-        const docHasRecords = (d) => !!d && recordFields.some(f => Array.isArray(d[f]) && d[f].length > 0);
-        const applyDoc = (d) => {
-          setStoreProfile(d.profile || { storeName: 'نیو قاری ہوزری اسٹور', phone: '0306-5378112', address: 'فیصل آباد' });
-          setSuppliers(d.suppliers || []); setStock(d.stock || []); setLedger(d.ledger || []); setStockHistory(d.stockHistory || []); setCustomers(d.customers || []); setCustomerLedger(d.customerLedger || []); setCapitalAccounts(d.capitalAccounts || []); setCapitalLedger(d.capitalLedger || []); setCashLedger(d.cashLedger || []); setDrawings(Array.isArray(d.drawings) ? d.drawings : []);
-          setReminderState((d.reminderState && typeof d.reminderState === 'object' && d.reminderState.reminded && typeof d.reminderState.reminded === 'object' && !Array.isArray(d.reminderState.reminded)) ? d.reminderState : { roundStarted: null, reminded: {} });
-          localHasRecordsRef.current = docHasRecords(d);
-        };
+        const onOnline = () => { if (pendingRef.current) flushPending(); else setNetState('online'); };
+        const onOffline = () => setNetState('offline');
+        window.addEventListener('online', onOnline);
+        window.addEventListener('offline', onOffline);
         const clearRecord = () => {
           setSuppliers([]); setStock([]); setLedger([]); setStockHistory([]); setCustomers([]); setCustomerLedger([]); setCapitalAccounts([]); setCapitalLedger([]); setCashLedger([]); setDrawings([]);
           setReminderState({ roundStarted: null, reminded: {} });
@@ -649,13 +808,34 @@
           localHasRecordsRef.current = false;
         };
         const unsubAuth = firebase.auth().onAuthStateChanged(u => {
-          setUser(u);
+          setUser(u); userRef.current = u;
           if (unsubDoc) { unsubDoc(); unsubDoc = null; }
           // New sign-in (or sign-out): nothing on screen is trusted yet.
           recordReadyRef.current = false; setRecordReady(false); setRecordLoadError('');
+          pendingRef.current = null; setPendingCount(0);
+          baseRevRef.current = 0; baseDataRef.current = null;
+          conflictAlertedRef.current = false;
           clearRecord();
           if(u) {
-            setLoading(true);
+            // v1.12: show the phone's own copy immediately (works offline,
+            // no re-login: Firebase Auth session persists on the device).
+            const pend = lsGet(pendingKey(u.uid));
+            const mir = lsGet(mirrorKey(u.uid));
+            if (pend && pend.data && KO.docHasRecords(pend.data)) {
+              pendingRef.current = pend; setPendingCount(pend.changes || 1);
+              baseRevRef.current = pend.baseRev || 0;
+              baseDataRef.current = KO.clone(pend.baseData || {});
+              applyDocData(pend.data);
+              markRecordReady();
+              setNetState(navigator.onLine ? 'syncing' : 'offline');
+            } else if (mir && mir.data && KO.docHasRecords(mir.data)) {
+              baseRevRef.current = (typeof mir.rev === 'number') ? mir.rev : KO.revOf(mir.data);
+              baseDataRef.current = KO.clone(mir.data);
+              applyDocData(mir.data);
+              markRecordReady();
+              setNetState(navigator.onLine ? 'online' : 'offline');
+            }
+            setLoading(!recordReadyRef.current);
             unsubDoc = db.collection('user_data').doc(u.uid).onSnapshot(doc => {
               const fromCache = !!(doc.metadata && doc.metadata.fromCache);
               const pendingImport = pendingImportRef.current;
@@ -676,37 +856,70 @@
                 if (pendingImport.clearTimer) clearTimeout(pendingImport.clearTimer);
                 pendingImportRef.current = null;
               }
-              if (doc.exists && docHasRecords(doc.data())) {
-                // Real record, from cache or server: safe to show and to save from.
-                applyDoc(doc.data());
+              if (doc.exists && KO.docHasRecords(doc.data())) {
+                const d = doc.data(); const sRev = KO.revOf(d);
+                if (pendingRef.current) {
+                  // Offline changes are queued on this phone: never let a
+                  // snapshot blank them. Server copy arrived -> merge/flush.
+                  if (!fromCache) flushPending();
+                  return;
+                }
+                if (fromCache && recordReadyRef.current && sRev < baseRevRef.current) return; // stale cache
+                applyDocData(d);
+                if (!fromCache) {
+                  baseRevRef.current = sRev; baseDataRef.current = KO.clone(d);
+                  saveMirror(u.uid, sRev, d);
+                  setNetState(prev => prev === 'syncing' ? prev : 'online');
+                } else if (!baseDataRef.current) {
+                  baseRevRef.current = sRev; baseDataRef.current = KO.clone(d);
+                }
                 markRecordReady();
               } else if (fromCache) {
                 // Empty/missing LOCAL cache only. The server copy may still
                 // hold the whole khata (fresh phone, second phone): keep the
                 // loading screen, show no zeros, and keep saves blocked.
-                // If a real record is already on screen, never blank it with
-                // an empty cached snapshot.
+                // If a real record is already on screen (mirror/cache),
+                // never blank it with an empty cached snapshot.
                 if (!recordReadyRef.current) setLoading(true);
+              } else if (recordReadyRef.current && localHasRecordsRef.current) {
+                // Server answered EMPTY but this phone holds a real record
+                // for the same account. Do not blank it and do not silently
+                // re-upload: queue the local copy and let him tap sync.
+                if (!pendingRef.current) {
+                  const m2 = lsGet(mirrorKey(u.uid));
+                  if (m2 && m2.data && KO.docHasRecords(m2.data)) {
+                    pendingRef.current = { baseRev: m2.rev || 0, baseData: KO.clone(m2.data), data: KO.clone(m2.data), changes: 1, queuedAt: new Date().toISOString() };
+                    savePending(u.uid);
+                  }
+                }
+                setNetState('conflict');
+                if (!conflictAlertedRef.current) {
+                  conflictAlertedRef.current = true;
+                  showAlert('⚠️ آن لائن ریکارڈ خالی نظر آ رہا ہے، مگر اس فون میں پورا کھاتہ موجود ہے۔\nریکارڈ مٹایا نہیں گیا۔ اوپر والے بٹن ”اب ہم وقت کریں“ سے اس فون والا کھاتہ آن لائن محفوظ کر دیں۔');
+                }
+                markRecordReady();
               } else {
                 // Server answered: the document is genuinely missing (new
                 // user) or genuinely empty. Empty state is correct now and
                 // the first save may create/fill it.
-                if (doc.exists) applyDoc(doc.data());
-                else localHasRecordsRef.current = false;
+                if (doc.exists) { applyDocData(doc.data()); baseDataRef.current = KO.clone(doc.data()); baseRevRef.current = KO.revOf(doc.data()); }
+                else { localHasRecordsRef.current = false; baseDataRef.current = {}; baseRevRef.current = 0; }
                 markRecordReady();
               }
             }, err => {
               // Load failed before the real record arrived: stay on the
               // loading screen with the error; saves remain blocked so an
-              // empty state can never overwrite the server record.
+              // empty state can never overwrite the server record. If the
+              // phone copy is already showing, keep using it offline.
               if (!recordReadyRef.current) { setRecordLoadError(err.message); setLoading(false); }
-              else showAlert('ریکارڈ لوڈ نہیں ہو سکا: ' + err.message);
+              else setNetState(navigator.onLine ? 'conflict' : 'offline');
             });
+            if (navigator.onLine && pendingRef.current) setTimeout(() => flushPending(), 500);
           } else {
             setLoading(false);
           }
         });
-        return () => { unsubAuth(); if (unsubDoc) unsubDoc(); };
+        return () => { unsubAuth(); if (unsubDoc) unsubDoc(); window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
       }, []);
 
       const sync = (newProfile=storeProfile, newS=suppliers, newSt=stock, newL=ledger, newSH=stockHistory, newCust=customers, newCL=customerLedger, newCap=capitalAccounts, newCapL=capitalLedger, newCash=cashLedger, onSaved=null, onError=null, newReminder=reminderState, suppressErrorAlert=false, newDrawings=drawings) => {
@@ -721,12 +934,53 @@
         }
         localHasRecordsRef.current = [newS, newSt, newL, newSH, newCust, newCL, newCap, newCapL, newCash, newDrawings].some(a => Array.isArray(a) && a.length > 0);
         setStoreProfile(newProfile); setSuppliers(newS); setStock(newSt); setLedger(newL); setStockHistory(newSH); setCustomers(newCust); setCustomerLedger(newCL); setCapitalAccounts(newCap); setCapitalLedger(newCapL); setCashLedger(newCash); setReminderState(newReminder); setDrawings(newDrawings);
-        if(user) {
-            setSaving(true);
-            db.collection('user_data').doc(user.uid).set({ profile: newProfile, suppliers: newS, stock: newSt, ledger: newL, stockHistory: newSH, customers: newCust, customerLedger: newCL, capitalAccounts: newCap, capitalLedger: newCapL, cashLedger: newCash, reminderState: newReminder, drawings: newDrawings }, { merge: true })
-              .then(() => { setSaving(false); if(onSaved) onSaved(); })
-              .catch(err => { setSaving(false); if(onError) onError(err); if(!suppressErrorAlert) showAlert('⚠️ محفوظ نہیں ہو سکا! انٹرنیٹ چیک کر کے دوبارہ کوشش کریں۔\n' + err.message); });
+        if(!user) return;
+        const dataObj = { profile: newProfile, suppliers: newS, stock: newSt, ledger: newL, stockHistory: newSH, customers: newCust, customerLedger: newCL, capitalAccounts: newCap, capitalLedger: newCapL, cashLedger: newCash, reminderState: newReminder, drawings: newDrawings };
+        // Mirror the latest local state on the phone first (offline reopen).
+        saveMirror(user.uid, baseRevRef.current, dataObj);
+        const queueOffline = () => {
+          if (pendingRef.current) {
+            pendingRef.current = Object.assign({}, pendingRef.current, { data: KO.clone(dataObj), changes: (pendingRef.current.changes || 0) + 1 });
+          } else {
+            pendingRef.current = { baseRev: baseRevRef.current, baseData: KO.clone(baseDataRef.current || {}), data: KO.clone(dataObj), changes: 1, queuedAt: new Date().toISOString() };
+          }
+          savePending(user.uid);
+        };
+        if (!navigator.onLine) {
+          // Offline: save on the phone now, auto-sync when net returns.
+          queueOffline();
+          setNetState('offline');
+          if (onSaved || onError) {
+            // Import/delete flows verify against the server; offline they
+            // must not claim success. The change stays queued meanwhile.
+            if (onError) onError(new Error('آف لائن ہے — تبدیلی فون میں محفوظ ہے، نیٹ آنے پر خود ہم وقت ہو جائے گی'));
+            else if (!suppressErrorAlert) showAlert('آف لائن ہے — تبدیلی فون میں محفوظ ہو گئی ہے، نیٹ آنے پر خود ہم وقت ہو جائے گی۔');
+          }
+          return;
         }
+        setSaving(true); setNetState('syncing');
+        const pend = pendingRef.current;
+        const baseData = pend ? pend.baseData : baseDataRef.current;
+        const baseRev = pend ? pend.baseRev : baseRevRef.current;
+        writeServer(user.uid, dataObj, baseData, baseRev)
+          .then(res => {
+            baseRevRef.current = res.rev;
+            baseDataRef.current = KO.clone(res.data);
+            if (pendingRef.current === pend) { pendingRef.current = null; savePending(user.uid); }
+            if (!KO.eq(res.data, dataObj)) applyDocData(res.data);
+            saveMirror(user.uid, res.rev, res.data);
+            setSaving(false); setNetState('saved');
+            if (res.conflicts > 0) showAlert(conflictMsg(res.conflicts));
+            if (onSaved) onSaved();
+          })
+          .catch(err => {
+            setSaving(false);
+            // Server unreachable: queue on the phone instead of losing it.
+            queueOffline();
+            setNetState(navigator.onLine ? 'conflict' : 'offline');
+            if (onError) onError(err);
+            else if (!suppressErrorAlert) showAlert('⚠️ ابھی سرور تک نہیں پہنچ سکا — تبدیلی فون میں محفوظ ہے، نیٹ آنے پر خود ہم وقت ہو جائے گی۔\n' + err.message);
+          });
       };
 
       const deleteRecord = (col, id, msg = 'کیا آپ واقعی اسے ڈیلیٹ کرنا چاہتے ہیں؟') => {
@@ -1803,6 +2057,14 @@
                   </div>
                   <button onClick={handleLogout} className="btn" style={{background:'#ffffff', color:'#d92d20'}}>لاگ آؤٹ</button>
               </div>
+              <div className={'net-banner no-print ' + (netState === 'offline' ? 'net-offline' : netState === 'syncing' ? 'net-syncing' : netState === 'conflict' ? 'net-conflict' : 'net-saved')}>
+                {netState === 'offline' && ('📴 آف لائن — کھاتہ فون میں چل رہا ہے' + (pendingCount > 0 ? '، ' + pendingCount + ' تبدیلیاں نیٹ آنے پر خود ہم وقت ہوں گی' : ''))}
+                {netState === 'syncing' && '🔄 ہم وقت ہو رہا ہے…'}
+                {netState === 'saved' && '✅ آن لائن — محفوظ ہو گیا'}
+                {netState === 'online' && '✅ آن لائن'}
+                {netState === 'conflict' && ('⚠️ ہم وقتی باقی ہے' + (pendingCount > 0 ? ' — ' + pendingCount + ' تبدیلیاں فون میں محفوظ ہیں' : ''))}
+                {(pendingCount > 0 && netState !== 'syncing') && <button onClick={() => flushPending()}>اب ہم وقت کریں</button>}
+              </div>
               
               {!viewingSup && !viewingCust && !viewingCap ? (
                 <>
@@ -1949,7 +2211,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.11 (v1.11)</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.12 (v1.12) — آف لائن</p>
                       </div>
                     )}
 
@@ -2629,7 +2891,7 @@
   </script>
   
   <script>
-    if ('serviceWorker' in navigator) {
+    if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
       window.addEventListener('load', () => {
         navigator.serviceWorker.register('./sw.js').then(() => console.log('SW OK'));
       });

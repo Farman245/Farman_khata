@@ -1,17 +1,1 @@
-{
-  "name": "Digital Khata",
-  "short_name": "Digital Khata",
-  "description": "Digital Ledger for New Qari Hosiery Store",
-  "start_url": "./index.html",
-  "display": "standalone",
-  "background_color": "#f4f7f6",
-  "theme_color": "#2c3e50",
-  "icons": [
-    {
-      "src": "https://cdn-icons-png.flaticon.com/512/3135/3135679.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
-    }
-  ]
-}
+{"background_color":"#f4f5f7","dir":"rtl","display":"standalone","lang":"ur","name":"New Qari Khata","scope":"./","short_name":"Qari Khata","start_url":"./index.html","theme_color":"#e63b2e"}
