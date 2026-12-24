@@ -1578,7 +1578,7 @@
         if (realBills.length && realBills[0] < todayPKT()) return 'یہ بقایا ' + realBills[0] + ' سے کھڑا ہے اور اب تک اس کی کوئی ادائیگی نہیں ہوئی۔';
         return 'اس بقایا کی اب تک کوئی ادائیگی نہیں ہوئی۔';
       };
-      const reminderMsg = (name, bal, custId) => 'السلام علیکم ' + name + ' صاحب!\n' + storeProfile.storeName + ' کی طرف سے ادائیگی کی یاد دہانی ہے۔\nآپ کے کھاتے میں ' + bal.toLocaleString() + ' روپے بقایا ہیں۔\n' + reminderTimeLine(custId) + '\nبراہ کرم یہ رقم آج ہی ادا کر دیں۔ اگر پوری رقم آج ممکن نہ ہو تو آج کچھ رقم بھیج کر باقی ادائیگی کی پکی تاریخ بتا دیں۔\nکاروبار کی روانی کے لیے آپ کی بروقت ادائیگی بہت ضروری ہے۔ ادائیگی کر کے رسید یا اسکرین شاٹ بھیج دیں۔\nشکریہ\n— ' + storeProfile.storeName;
+      const reminderMsg = (name, bal, custId) => 'السلام علیکم ' + name + ' صاحب!\n' + storeProfile.storeName + ' کی طرف سے ادائیگی کی یاد دہانی ہے۔\nآپ کے کھاتے میں ' + bal.toLocaleString() + ' روپے بقایا ہیں۔\n' + reminderTimeLine(custId) + '\nبراہ کرم یہ رقم آج ہی ادا کر دیں۔\nکاروبار کی روانی کے لیے آپ کی بروقت ادائیگی بہت ضروری ہے۔ ادائیگی کر کے رسید یا اسکرین شاٹ بھیج دیں۔\nشکریہ\n— ' + storeProfile.storeName;
       // WhatsApp receipt for one entry (customer وصولی/بل, supplier ادائیگی/بل).
       // Opens in WhatsApp Business (see openWhatsApp) — sending stays in his hands, nothing is auto-sent.
       const shopPhoneLine = () => String(storeProfile.phone || '03065378112').replace(/[^0-9]/g, '') || '03065378112';
@@ -2211,7 +2211,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.12 (v1.12) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.13 (v1.13) — آف لائن</p>
                       </div>
                     )}
 
