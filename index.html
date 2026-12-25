@@ -531,10 +531,70 @@
       var makeManual = function (id, kind, date, amount, note) {
         return { id: id, kind: kind, date: date, amount: amt(amount), note: String(note || '').trim() };
       };
+      
+      // v1.21: PDF data for روزنامچہ — daily / monthly / complete.
+      // Pure: returns plain rows (line + section headers) with running
+      // balance; the UI maps them to PDF cells. Discount entries are
+      // already excluded by deriveLines.
+      var pdfData = function (lines, opening, mode, date, today) {
+        var o = normalizeOpening(opening);
+        var from, to, title, subtitle, fileName;
+        if (mode === 'daily') {
+          from = date; to = addDays(date, 1);
+          title = 'روزنامچہ — روزانہ'; subtitle = 'تاریخ: ' + date;
+          fileName = 'roznamcha-' + date + '.pdf';
+        } else if (mode === 'monthly') {
+          var month = date.slice(0, 7);
+          from = month + '-01';
+          var y = Number(month.slice(0, 4)), m = Number(month.slice(5, 7));
+          to = (m === 12 ? (y + 1) + '-01' : y + '-' + ('0' + (m + 1)).slice(-2)) + '-01';
+          if (o && o.date > from && o.date < to) from = o.date; // chain starts at opening
+          title = 'روزنامچہ — ماہانہ'; subtitle = 'مہینہ: ' + month;
+          fileName = 'roznamcha-month-' + month + '.pdf';
+        } else {
+          from = o ? o.date : ((lines && lines.length) ? lines[0].date : today);
+          to = addDays(today, 1);
+          title = 'روزنامچہ — مکمل ریکارڈ';
+          subtitle = 'از ' + from + ' تا ' + today;
+          fileName = 'roznamcha-complete-' + today + '.pdf';
+        }
+        var sel = (lines || []).filter(function (l) { return l.date >= from && l.date < to; });
+        var open = balanceBefore(lines, from, opening);
+        var totalIn = 0, totalOut = 0;
+        sel.forEach(function (l) { if (l.dir === 'in') totalIn += l.amount; else totalOut += l.amount; });
+        var rows = [], run = open, n = 0, curGroup = null;
+        var groupOf = function (l) { return mode === 'monthly' ? l.date : (mode === 'complete' ? l.date.slice(0, 7) : null); };
+        var groupTotals = {};
+        sel.forEach(function (l) {
+          var g = groupOf(l); if (!g) return;
+          groupTotals[g] = groupTotals[g] || { totalIn: 0, totalOut: 0, count: 0 };
+          groupTotals[g][l.dir === 'in' ? 'totalIn' : 'totalOut'] += l.amount;
+          groupTotals[g].count++;
+        });
+        sel.forEach(function (l) {
+          var g = groupOf(l);
+          if (g && g !== curGroup) {
+            curGroup = g;
+            var gt = groupTotals[g];
+            rows.push({ kind: 'section', text: (mode === 'monthly' ? 'تاریخ: ' : 'مہینہ: ') + g +
+              ' — آمد Rs ' + gt.totalIn.toLocaleString() + '، خرچ Rs ' + gt.totalOut.toLocaleString() +
+              ' (' + gt.count + ' انٹریاں)' });
+          }
+          run += l.dir === 'in' ? l.amount : -l.amount;
+          n++;
+          rows.push({ kind: 'line', n: n, date: l.date, label: l.label,
+            partyName: l.partyName || '', note: l.note || '',
+            amountIn: l.dir === 'in' ? l.amount : 0,
+            amountOut: l.dir === 'out' ? l.amount : 0, balance: run });
+        });
+        return { mode: mode, from: from, to: to, title: title, subtitle: subtitle,
+          fileName: fileName, opening: open, totalIn: totalIn, totalOut: totalOut,
+          closing: open + totalIn - totalOut, count: sel.length, rows: rows };
+      };
       return { LABELS: LABELS, isDate: isDate, isDiscountEntry: isDiscountEntry, normalizeOpening: normalizeOpening,
         deriveLines: deriveLines, balanceBefore: balanceBefore, daySummary: daySummary,
         monthSummary: monthSummary, addDays: addDays, upsertManual: upsertManual,
-        removeManual: removeManual, makeManual: makeManual };
+        removeManual: removeManual, makeManual: makeManual, pdfData: pdfData };
     })();
     // [/v119-rozna-helpers]
   </script>
@@ -2615,6 +2675,39 @@
           ], safeFileName(item.name) + '-stock-history-' + todayPKT() + '.pdf'));
       };
 
+
+      // v1.21: روزنامچہ PDF — daily / monthly / complete (reuses makePdf;
+      // renderPdfPages paginates, so a large complete record is fine).
+      const pdfRoznaMcha = (mode) => {
+        const d = KR.pdfData(roznaLines, roznaMchaOpening, mode, roznaDate, todayPKT());
+        const cols = [
+          { label: '#', w: 0.5, align: 'center', num: true },
+          { label: 'تاریخ', w: 1.25, align: 'center', num: true },
+          { label: 'تفصیل', w: 2.9, align: 'right' },
+          { label: 'آمد', w: 1.25, align: 'center', num: true, bg: '#e2f4e5' },
+          { label: 'خرچ', w: 1.25, align: 'center', num: true, bg: '#fde8ec' },
+          { label: 'بقایا', w: 1.4, align: 'center', num: true }
+        ];
+        const rows = d.rows.map(r => r.kind === 'section'
+          ? { bg: '#eef2f7', cells: [pdfCell(''), pdfCell(''), pdfCell(r.text, '#1d4ed8', true), pdfCell(''), pdfCell(''), pdfCell('')] }
+          : [pdfCell(r.n, '#555555'), pdfCell(r.date, '#333333'),
+             pdfCell(((r.partyName ? r.partyName + ' — ' : '') + (r.note ? r.note + ' ' : '') + '(' + r.label + ')')),
+             r.amountIn ? pdfCell(fmtNum(r.amountIn), '#1e8449', true) : pdfCell('-', '#999999'),
+             r.amountOut ? pdfCell(fmtNum(r.amountOut), '#c0392b', true) : pdfCell('-', '#999999'),
+             cashCell(r.balance)]);
+        makePdf(pdfSpec(d.title, d.subtitle + ' — انٹریوں کی تعداد: ' + d.count + ' (All)', cols, rows, [
+          ['ابتدائی بقایا', fmtNum(d.opening) + ' Rs', '#1d4ed8'],
+          ['کل آمد', fmtNum(d.totalIn) + ' Rs', '#1e8449'],
+          ['کل خرچ', fmtNum(d.totalOut) + ' Rs', '#c0392b'],
+          ['اختتامی بقایا', fmtNum(d.closing) + ' Rs', d.closing < 0 ? '#c0392b' : '#1e8449']
+        ], d.fileName, false, [
+          ['ابتدائی بقایا', 'Opening', 'Rs ' + fmtNum(d.opening), '#1d4ed8'],
+          ['کل آمد', 'Total In', 'Rs ' + fmtNum(d.totalIn), '#1e8449'],
+          ['کل خرچ', 'Total Out', 'Rs ' + fmtNum(d.totalOut), '#c0392b'],
+          ['اختتامی بقایا', 'Closing', 'Rs ' + fmtNum(d.closing), d.closing < 0 ? '#c0392b' : '#1e8449']
+        ]));
+      };
+
       const legendCust = (<div className="legend no-print"><span>گلابی خانہ = لینا ہے، سبز خانہ = دینا ہے:</span><span className="chip chip-bill">بل — مال گیا</span><span className="chip chip-in">وصولی — پیسے آئے</span></div>);
       const legendSup = (<div className="legend no-print"><span>سبز خانہ = دینا ہے، گلابی خانہ = ادائیگی:</span><span className="chip chip-bill">بل — مال آیا</span><span className="chip chip-out">ادائیگی — پیسے گئے</span></div>);
       const legendCash = (<div className="legend no-print"><span>سبز خانہ = آمد، گلابی خانہ = خرچ:</span><span className="chip chip-in">آمد — پیسے آئے</span><span className="chip chip-out">خرچ — پیسے گئے</span></div>);
@@ -2977,7 +3070,7 @@
                              <button className="btn btn-green" style={{width:'100%'}}>ابتدائی بقایا محفوظ کریں</button>
                          </form>
                          {roznaMchaOpening && <button className="btn btn-gray" style={{width:'100%', marginTop:'5px'}} onClick={()=>{ sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, reminderState, false, drawings, roznaMcha, null); showAlert('ابتدائی بقایا ختم ہو گیا — اب سلسلہ پہلی انٹری سے صفر سے شروع ہوگا۔'); }}>ابتدائی بقایا ختم کریں</button>}
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.20 (v1.20) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.21 (v1.21) — آف لائن</p>
                       </div>
                     )}
 
@@ -3000,6 +3093,11 @@
                             <button className="btn btn-green" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'cashSale'})}>+ کیش سیل</button>
                             <button className="btn btn-red" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'otherExpense'})}>+ دیگر خرچ</button>
                         </div>
+                        <div style={{display:'flex', gap:'5px', marginBottom:'10px'}} className="no-print">
+                            <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('daily')}>📄 روزانہ PDF</button>
+                            <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('monthly')}>📄 ماہانہ PDF</button>
+                            <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('complete')}>📄 مکمل PDF</button>
+                        </div>
                         <div className="dg-count">انٹریوں کی تعداد: {roznaDay.lines.length} (All)</div>
                         <div className="card table-container" style={{padding:'4px'}}>
                           <table className="dg-table">
@@ -3014,9 +3112,12 @@
                                   <td className="num-cell col-get">{l.dir==='out' ? l.amount.toLocaleString() : '-'}</td>
                                   <td className="no-print" style={{textAlign:'center'}}>
                                     {l.manualId ? (<span>
-                                      <button className="btn btn-gray icon-btn" onClick={()=>setModal({type:'roznaEntry', kind:l.source, item:roznaMcha.find(x=>x.id===l.manualId)})}>✎</button>
-                                      <button className="btn btn-red icon-btn" onClick={()=>deleteRecord('roznaMcha', l.manualId)}>🗑</button>
-                                    </span>) : <span style={{fontSize:'11px', color:'#6b7280'}}>کھاتے سے</span>}
+                                      <button className="btn btn-gray icon-btn" title="انٹری/تاریخ تبدیل کریں" onClick={()=>setModal({type:'roznaEntry', kind:l.source, item:roznaMcha.find(x=>x.id===l.manualId)})}>✎</button>
+                                      <button className="btn btn-red icon-btn" title="حذف کریں" onClick={()=>deleteRecord('roznaMcha', l.manualId, 'کیا آپ واقعی یہ روزنامچہ انٹری حذف کرنا چاہتے ہیں؟\n' + l.label + ' — Rs ' + l.amount.toLocaleString() + ' — ' + l.date)}>🗑</button>
+                                    </span>) : (<span>
+                                      <button className="btn btn-gray icon-btn" title="کھاتے کی انٹری/تاریخ تبدیل کریں" onClick={()=>setModal({type:'editEntry', col: l.source === 'customer' ? 'customerLedger' : 'ledger', partyName: l.partyName, item: (l.source === 'customer' ? customerLedger : ledger).find(x=>x.id===l.entryId)})}>✎</button>
+                                      <button className="btn btn-red icon-btn" title="کھاتے سے حذف کریں" onClick={()=>deleteRecord(l.source === 'customer' ? 'customerLedger' : 'ledger', l.entryId, 'کیا آپ واقعی یہ انٹری حذف کرنا چاہتے ہیں؟ یہ کھاتے اور روزنامچہ دونوں سے حذف ہو جائے گی۔\n' + l.partyName + ' — ' + l.label + ' Rs ' + l.amount.toLocaleString() + ' — ' + l.date)}>🗑</button>
+                                    </span>)}
                                   </td>
                                 </tr>
                               ))}
@@ -3570,7 +3671,7 @@
                       setModal(null);
                       if (photoWarning) showAlert(photoWarning);
                   }}>
-                      <h3>انٹری تبدیل کریں</h3>
+                      <h3>انٹری تبدیل کریں{modal.partyName ? ' — ' + modal.partyName : ''}</h3>
                       <input name="d" type="date" defaultValue={modal.item.date} required />
                       <input name="a" type="number" defaultValue={modal.item.amount} required />
                       <input name="n" defaultValue={modal.item.note} required />
