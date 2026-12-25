@@ -1,8 +1,8 @@
-// New Qari Khata v1.18 — offline shell cache (web/GitHub Pages copy).
+// New Qari Khata v1.19 — offline shell cache (web/GitHub Pages copy).
 // The khata record itself lives in Firebase + the phone mirror in
 // localStorage; this worker only caches the app shell and vendor scripts
 // so the page opens without internet after the first load.
-const CACHE = 'qari-khata-v118';
+const CACHE = 'qari-khata-v119';
 const SHELL = [
   './',
   './index.html',

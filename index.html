@@ -226,7 +226,7 @@
     // the same item; both-sides edits keep this phone's copy and are
     // counted as conflicts so the app can tell the user, never silently.
     window.KhataOffline = (function () {
-      var FIELDS = ['suppliers','stock','ledger','stockHistory','customers','customerLedger','capitalAccounts','capitalLedger','cashLedger','drawings'];
+      var FIELDS = ['suppliers','stock','ledger','stockHistory','customers','customerLedger','capitalAccounts','capitalLedger','cashLedger','drawings','roznaMcha'];
       var clone = function (x) { return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); };
       var eq = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
       var keyOf = function (x) { return (x && x.id !== undefined && x.id !== null) ? 'id:' + x.id : 'json:' + JSON.stringify(x); };
@@ -278,6 +278,8 @@
         data.profile = pr.value; conflicts += pr.conflicts;
         var rr = mergeValue(server.reminderState, local.reminderState, base.reminderState);
         data.reminderState = rr.value; conflicts += rr.conflicts;
+        var ro = mergeValue(server.roznaMchaOpening, local.roznaMchaOpening, base.roznaMchaOpening);
+        data.roznaMchaOpening = ro.value; conflicts += ro.conflicts;
         return { data: data, conflicts: conflicts };
       }
       return { FIELDS: FIELDS, clone: clone, eq: eq, revOf: revOf, docHasRecords: docHasRecords, mergeRecords: mergeRecords };
@@ -419,6 +421,114 @@
       };
     })();
     // [/v118-photo-helpers]
+  </script>
+  <script>
+    // ---- v1.19 روزنامچہ (daily cash book) helpers (pure, no Firebase) ----
+    // Automatic lines are DERIVED live from account entries, never stored:
+    // customer payment = آمد, supplier payment = خرچ; bill/purchase
+    // entries never post. Only manual lines (کیش سیل / دیگر خرچ) are
+    // stored, in record field `roznaMcha`; the optional initial opening
+    // balance is record field `roznaMchaOpening` {amount, date}.
+    // نکاسی (drawings) stays separate and is NOT auto-posted here.
+    // [v119-rozna-helpers]
+    window.KhataRoznaMcha = (function () {
+      var isDate = function (d) { return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d); };
+      var amt = function (x) { var n = Number(x); return isFinite(n) ? n : 0; };
+      var LABELS = { customer: 'کسٹمر وصولی', cashSale: 'کیش سیل', supplier: 'سپلائر ادائیگی', otherExpense: 'دیگر خرچ' };
+      var normalizeOpening = function (o) {
+        if (!o || typeof o !== 'object' || Array.isArray(o) || !isDate(o.date)) return null;
+        return { amount: amt(o.amount), date: o.date };
+      };
+      var deriveLines = function (rec) {
+        rec = rec || {};
+        var custName = {}, supName = {};
+        (rec.customers || []).forEach(function (c) { if (c) custName[c.id] = c.name || ''; });
+        (rec.suppliers || []).forEach(function (x) { if (x) supName[x.id] = x.name || ''; });
+        var lines = [];
+        (rec.customerLedger || []).forEach(function (e) {
+          if (!e || e.type !== 'payment' || !isDate(e.date) || !(amt(e.amount) > 0)) return;
+          lines.push({ key: 'c:' + e.id, date: e.date, amount: amt(e.amount), dir: 'in',
+            source: 'customer', label: LABELS.customer, partyName: custName[e.customerId] || 'کسٹمر',
+            note: e.note || '', entryId: e.id, manualId: null, sortId: amt(e.id) });
+        });
+        (rec.ledger || []).forEach(function (e) {
+          if (!e || e.type !== 'payment' || !isDate(e.date) || !(amt(e.amount) > 0)) return;
+          lines.push({ key: 's:' + e.id, date: e.date, amount: amt(e.amount), dir: 'out',
+            source: 'supplier', label: LABELS.supplier, partyName: supName[e.supplierId] || 'سپلائر',
+            note: e.note || '', entryId: e.id, manualId: null, sortId: amt(e.id) });
+        });
+        (rec.roznaMcha || []).forEach(function (e) {
+          if (!e || !isDate(e.date) || !(amt(e.amount) > 0)) return;
+          if (e.kind !== 'cashSale' && e.kind !== 'otherExpense') return;
+          lines.push({ key: 'm:' + e.id, date: e.date, amount: amt(e.amount),
+            dir: e.kind === 'cashSale' ? 'in' : 'out', source: e.kind, label: LABELS[e.kind],
+            partyName: '', note: e.note || '', entryId: null, manualId: e.id, sortId: amt(e.id) });
+        });
+        lines.sort(function (a, b) {
+          if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+          if (a.sortId !== b.sortId) return a.sortId - b.sortId;
+          return a.key < b.key ? -1 : 1;
+        });
+        return lines;
+      };
+      var netOf = function (lines, from, toExclusive) {
+        return (lines || []).reduce(function (a, l) {
+          if (from && l.date < from) return a;
+          if (toExclusive && l.date >= toExclusive) return a;
+          return a + (l.dir === 'in' ? l.amount : -l.amount);
+        }, 0);
+      };
+      // Balance at the START of `date`. With an initial opening setting,
+      // the chain is anchored at its date: entries before that date are
+      // excluded from the chain on/after it (before it, the old chain
+      // from 0 is shown, so historical days still read sensibly).
+      var balanceBefore = function (lines, date, opening) {
+        var o = normalizeOpening(opening);
+        if (o && date >= o.date) return o.amount + netOf(lines, o.date, date);
+        return netOf(lines, null, date);
+      };
+      var daySummary = function (lines, date, opening) {
+        var day = (lines || []).filter(function (l) { return l.date === date; });
+        var totalIn = day.reduce(function (a, l) { return a + (l.dir === 'in' ? l.amount : 0); }, 0);
+        var totalOut = day.reduce(function (a, l) { return a + (l.dir === 'out' ? l.amount : 0); }, 0);
+        var open = balanceBefore(lines, date, opening);
+        return { date: date, lines: day, opening: open, totalIn: totalIn,
+          totalOut: totalOut, closing: open + totalIn - totalOut };
+      };
+      var addDays = function (date, n) {
+        var d = new Date(date + 'T12:00:00Z');
+        d.setUTCDate(d.getUTCDate() + n);
+        return d.toISOString().slice(0, 10);
+      };
+      var monthSummary = function (lines, month, opening) {
+        var inMonth = (lines || []).filter(function (l) { return l.date.slice(0, 7) === month; });
+        var totalIn = inMonth.reduce(function (a, l) { return a + (l.dir === 'in' ? l.amount : 0); }, 0);
+        var totalOut = inMonth.reduce(function (a, l) { return a + (l.dir === 'out' ? l.amount : 0); }, 0);
+        var first = month + '-01';
+        var y = Number(month.slice(0, 4)), m = Number(month.slice(5, 7));
+        var next = (m === 12 ? (y + 1) + '-01' : y + '-' + ('0' + (m + 1)).slice(-2)) + '-01';
+        return { month: month, count: inMonth.length, totalIn: totalIn, totalOut: totalOut,
+          net: totalIn - totalOut, opening: balanceBefore(lines, first, opening),
+          closing: balanceBefore(lines, next, opening) };
+      };
+      // Manual-entry CRUD on the stored array (newest first, like drawings).
+      var upsertManual = function (list, entry) {
+        var found = (list || []).some(function (x) { return x && x.id === entry.id; });
+        if (found) return (list || []).map(function (x) { return x && x.id === entry.id ? entry : x; });
+        return [entry].concat(list || []);
+      };
+      var removeManual = function (list, id) {
+        return (list || []).filter(function (x) { return !x || x.id !== id; });
+      };
+      var makeManual = function (id, kind, date, amount, note) {
+        return { id: id, kind: kind, date: date, amount: amt(amount), note: String(note || '').trim() };
+      };
+      return { LABELS: LABELS, isDate: isDate, normalizeOpening: normalizeOpening,
+        deriveLines: deriveLines, balanceBefore: balanceBefore, daySummary: daySummary,
+        monthSummary: monthSummary, addDays: addDays, upsertManual: upsertManual,
+        removeManual: removeManual, makeManual: makeManual };
+    })();
+    // [/v119-rozna-helpers]
   </script>
   <script type="text/babel">
     const firebaseConfig = { apiKey: "AIzaSyCb7MQuMjkDuDGc0PXFK07xb8eN1_srbGU", authDomain: "farman-93e1d.firebaseapp.com", projectId: "farman-93e1d", storageBucket: "farman-93e1d.firebasestorage.app", messagingSenderId: "838060218283", appId: "1:838060218283:web:92df7394c10ea4212264ee" };
@@ -801,6 +911,9 @@
       const [capitalLedger, setCapitalLedger] = useState([]);
       const [cashLedger, setCashLedger] = useState([]);
       const [drawings, setDrawings] = useState([]); // سرمایہ سے نکاسی (drawings)
+      const [roznaMcha, setRoznaMcha] = useState([]); // v1.19 manual روزنامچہ lines only (کیش سیل/دیگر خرچ)
+      const [roznaMchaOpening, setRoznaMchaOpening] = useState(null); // v1.19 {amount,date} | null
+      const [roznaDate, setRoznaDate] = useState(todayPKT());
       // Reminder round state, saved inside the same Firebase document so it
       // works across phones: { roundStarted: 'YYYY-MM-DD', reminded: {customerId: 'YYYY-MM-DD'} }
       const [reminderState, setReminderState] = useState({ roundStarted: null, reminded: {} });
@@ -1169,7 +1282,8 @@
       const applyDocData = (d) => {
         d = d || {};
         setStoreProfile(d.profile || { storeName: 'نیو قاری ہوزری اسٹور', phone: '0306-5378112', address: 'فیصل آباد' });
-        setSuppliers(d.suppliers || []); setStock(d.stock || []); setLedger(d.ledger || []); setStockHistory(d.stockHistory || []); setCustomers(d.customers || []); setCustomerLedger(d.customerLedger || []); setCapitalAccounts(d.capitalAccounts || []); setCapitalLedger(d.capitalLedger || []); setCashLedger(d.cashLedger || []); setDrawings(Array.isArray(d.drawings) ? d.drawings : []);
+        setSuppliers(d.suppliers || []); setStock(d.stock || []); setLedger(d.ledger || []); setStockHistory(d.stockHistory || []); setCustomers(d.customers || []); setCustomerLedger(d.customerLedger || []); setCapitalAccounts(d.capitalAccounts || []); setCapitalLedger(d.capitalLedger || []); setCashLedger(d.cashLedger || []); setDrawings(Array.isArray(d.drawings) ? d.drawings : []); setRoznaMcha(Array.isArray(d.roznaMcha) ? d.roznaMcha : []);
+        setRoznaMchaOpening(window.KhataRoznaMcha.normalizeOpening(d.roznaMchaOpening));
         setReminderState((d.reminderState && typeof d.reminderState === 'object' && d.reminderState.reminded && typeof d.reminderState.reminded === 'object' && !Array.isArray(d.reminderState.reminded)) ? d.reminderState : { roundStarted: null, reminded: {} });
         localHasRecordsRef.current = KO.docHasRecords(d);
       };
@@ -1363,7 +1477,7 @@
         return () => { unsubAuth(); if (unsubDoc) unsubDoc(); window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
       }, []);
 
-      const sync = (newProfile=storeProfile, newS=suppliers, newSt=stock, newL=ledger, newSH=stockHistory, newCust=customers, newCL=customerLedger, newCap=capitalAccounts, newCapL=capitalLedger, newCash=cashLedger, onSaved=null, onError=null, newReminder=reminderState, suppressErrorAlert=false, newDrawings=drawings) => {
+      const sync = (newProfile=storeProfile, newS=suppliers, newSt=stock, newL=ledger, newSH=stockHistory, newCust=customers, newCL=customerLedger, newCap=capitalAccounts, newCapL=capitalLedger, newCash=cashLedger, onSaved=null, onError=null, newReminder=reminderState, suppressErrorAlert=false, newDrawings=drawings, newRozna=roznaMcha, newRoznaOpening=roznaMchaOpening) => {
         // DATA-SAFETY GUARD: never save before the real record has loaded.
         // sync() writes every field, so saving the initial empty state on a
         // fresh/second phone would wipe the server record. Block the save
@@ -1373,10 +1487,10 @@
           if (onError) onError(new Error('record-not-loaded'));
           return;
         }
-        localHasRecordsRef.current = [newS, newSt, newL, newSH, newCust, newCL, newCap, newCapL, newCash, newDrawings].some(a => Array.isArray(a) && a.length > 0);
-        setStoreProfile(newProfile); setSuppliers(newS); setStock(newSt); setLedger(newL); setStockHistory(newSH); setCustomers(newCust); setCustomerLedger(newCL); setCapitalAccounts(newCap); setCapitalLedger(newCapL); setCashLedger(newCash); setReminderState(newReminder); setDrawings(newDrawings);
+        localHasRecordsRef.current = [newS, newSt, newL, newSH, newCust, newCL, newCap, newCapL, newCash, newDrawings, newRozna].some(a => Array.isArray(a) && a.length > 0);
+        setStoreProfile(newProfile); setSuppliers(newS); setStock(newSt); setLedger(newL); setStockHistory(newSH); setCustomers(newCust); setCustomerLedger(newCL); setCapitalAccounts(newCap); setCapitalLedger(newCapL); setCashLedger(newCash); setReminderState(newReminder); setDrawings(newDrawings); setRoznaMcha(newRozna); setRoznaMchaOpening(newRoznaOpening);
         if(!user) return;
-        const dataObj = { profile: newProfile, suppliers: newS, stock: newSt, ledger: newL, stockHistory: newSH, customers: newCust, customerLedger: newCL, capitalAccounts: newCap, capitalLedger: newCapL, cashLedger: newCash, reminderState: newReminder, drawings: newDrawings };
+        const dataObj = { profile: newProfile, suppliers: newS, stock: newSt, ledger: newL, stockHistory: newSH, customers: newCust, customerLedger: newCL, capitalAccounts: newCap, capitalLedger: newCapL, cashLedger: newCash, reminderState: newReminder, drawings: newDrawings, roznaMcha: newRozna, roznaMchaOpening: newRoznaOpening };
         // Mirror the latest local state on the phone first (offline reopen).
         saveMirror(user.uid, baseRevRef.current, dataObj);
         const queueOffline = () => {
@@ -1426,7 +1540,7 @@
 
       const deleteRecord = (col, id, msg = 'کیا آپ واقعی اسے ڈیلیٹ کرنا چاہتے ہیں؟') => {
         askConfirm(msg, () => {
-        let nS=[...suppliers], nSt=[...stock], nL=[...ledger], nSH=[...stockHistory], nC=[...customers], nCL=[...customerLedger], nCap=[...capitalAccounts], nCapL=[...capitalLedger], nCash=[...cashLedger], nDraw=[...drawings];
+        let nS=[...suppliers], nSt=[...stock], nL=[...ledger], nSH=[...stockHistory], nC=[...customers], nCL=[...customerLedger], nCap=[...capitalAccounts], nCapL=[...capitalLedger], nCash=[...cashLedger], nDraw=[...drawings], nRoz=[...roznaMcha];
         
         if(col === 'supplier') nS = nS.filter(x=>x.id!==id);
         if(col === 'customer') nC = nC.filter(x=>x.id!==id);
@@ -1437,8 +1551,9 @@
         if(col === 'cashLedger') nCash = nCash.filter(x=>x.id!==id);
         if(col === 'capitalLedger') nCapL = nCapL.filter(x=>x.id!==id);
         if(col === 'drawings') nDraw = nDraw.filter(x=>x.id!==id);
+        if(col === 'roznaMcha') nRoz = nRoz.filter(x=>x.id!==id);
         
-        sync(storeProfile, nS, nSt, nL, nSH, nC, nCL, nCap, nCapL, nCash, null, null, reminderState, false, nDraw);
+        sync(storeProfile, nS, nSt, nL, nSH, nC, nCL, nCap, nCapL, nCash, null, null, reminderState, false, nDraw, nRoz);
 
         // v1.18: deleting a customer/supplier entry deletes its photo doc
         // too (best effort; queued in the photo queue when offline).
@@ -1491,7 +1606,7 @@
       };
 
       const downloadBackup = () => {
-        const backup = { exportedAt: new Date().toISOString(), profile: storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, reminderState, drawings };
+        const backup = { exportedAt: new Date().toISOString(), profile: storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, reminderState, drawings, roznaMcha, roznaMchaOpening };
         saveTextFile('khata-backup-' + todayPKT() + '.json', JSON.stringify(backup, null, 2), 'application/json;charset=utf-8;');
       };
 
@@ -2128,6 +2243,13 @@
       const drawingsTotal = drawings.reduce((a, d) => a + (Number(d.amount) || 0), 0);
       const drawingsMonthTotal = drawings.filter(d => (d.date || '').startsWith(drawingMonth)).reduce((a, d) => a + (Number(d.amount) || 0), 0);
       const drawingsThisMonthTotal = drawings.filter(d => (d.date || '').startsWith(todayPKT().slice(0, 7))).reduce((a, d) => a + (Number(d.amount) || 0), 0);
+      // v1.19 روزنامچہ: auto lines derived live from account payment
+      // entries + stored manual lines; nothing duplicated in the record.
+      const KR = window.KhataRoznaMcha;
+      const roznaLines = KR.deriveLines({ customers, customerLedger, suppliers, ledger, roznaMcha });
+      const roznaDay = KR.daySummary(roznaLines, roznaDate, roznaMchaOpening);
+      const roznaMonth = KR.monthSummary(roznaLines, roznaDate.slice(0, 7), roznaMchaOpening);
+      const roznaToday = KR.daySummary(roznaLines, todayPKT(), roznaMchaOpening);
       const shownDrawings = drawings
         .filter(d => drawingAllMonths || (d.date || '').startsWith(drawingMonth))
         .filter(d => ((d.who || '') + ' ' + (d.note || '')).includes(drawingSearch.trim()))
@@ -2615,6 +2737,7 @@
                 <>
                   <div className="tab-bar no-print">
                     <button className={`tab-btn ${activeTab==='home'?'active-tab':''}`} onClick={()=>goTab('home')}>ہوم</button>
+                    <button className={`tab-btn ${activeTab==='roznaMcha'?'active-tab':''}`} onClick={()=>goTab('roznaMcha')}>روزنامچہ</button>
                     <button className={`tab-btn ${activeTab==='drawings'?'active-tab':''}`} onClick={()=>goTab('drawings')}>نکاسی</button>
                     <button className={`tab-btn ${activeTab==='ledger'?'active-tab':''}`} onClick={()=>goTab('ledger')}>سپلائر</button>
                     <button className={`tab-btn ${activeTab==='customers'?'active-tab':''}`} onClick={()=>goTab('customers')}>کسٹمر</button>
@@ -2658,6 +2781,10 @@
                           <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('customers')}><div className="dg-label">کل لینا ہے</div><div className="dg-eng">You'll Get</div><div className="dg-amt amt-get">Rs {totalGetSide.toLocaleString()}</div><div className="dg-sub">{customers.length} کسٹمر</div></div>
                           <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('ledger')}><div className="dg-label">کل دینا ہے</div><div className="dg-eng">You'll Give</div><div className="dg-amt amt-give">Rs {totalGiveSide.toLocaleString()}</div><div className="dg-sub">{suppliers.length} سپلائر</div></div>
                           <div className="dg-cell"><div className="dg-label">نیٹ بقایا</div><div className="dg-eng">Net Balance</div><div className="dg-amt" style={{color: netKhata >= 0 ? '#159947' : '#d92323'}}>Rs {Math.abs(netKhata).toLocaleString()}</div><div className="dg-sub">{netKhata >= 0 ? 'دینا زیادہ ہے' : 'لینا زیادہ ہے'}</div></div>
+                        </div>
+                        <div className="card" style={{border:'2px solid #159947', background:'#eafaf1', textAlign:'center', cursor:'pointer'}} onClick={()=>{ setRoznaDate(todayPKT()); goTab('roznaMcha'); }}>
+                          <h3 style={{margin:'0 0 4px', color:'#1e8449', fontSize:'20px'}}>📒 آج کا روزنامچہ</h3>
+                          <div style={{fontSize:'14px'}}>آمد Rs {roznaToday.totalIn.toLocaleString()} — خرچ Rs {roznaToday.totalOut.toLocaleString()} — بقایا Rs {roznaToday.closing.toLocaleString()}</div>
                         </div>
                         <div className="dg-summary two">
                           <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('cash')}><div className="dg-label">موجودہ کیش</div><div className="dg-amt" style={{color:'#1d4ed8'}}>Rs {totalCash.toLocaleString()}</div><div className="dg-sub">کیش بک</div></div>
@@ -2834,7 +2961,71 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.18 (v1.18) — آف لائن</p>
+                         <hr />
+                         <h3>📒 روزنامچہ — ابتدائی بقایا</h3>
+                         <p style={{fontSize:'13px'}}>روزنامچہ کس تاریخ سے کتنے بقایا سے شروع ہو۔ اس تاریخ سے پہلے کی انٹریاں بقایا کے سلسلے میں شامل نہیں ہوں گی۔ خالی چھوڑیں تو بقایا سب سے پہلی انٹری سے صفر سے شروع ہوگا۔{roznaMchaOpening ? ' موجودہ: Rs ' + roznaMchaOpening.amount.toLocaleString() + ' از ' + roznaMchaOpening.date : ' ابھی مقرر نہیں ہے۔'}</p>
+                         <form onSubmit={(e)=>{ e.preventDefault(); const f = new FormData(e.target); const a = parseInt(f.get('ra')); const d = f.get('rd'); if (isNaN(a) || !d) return showAlert('رقم اور تاریخ درست لکھیں'); sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, reminderState, false, drawings, roznaMcha, { amount: a, date: d }); showAlert('روزنامچہ کا ابتدائی بقایا محفوظ ہو گیا!'); }}>
+                             <label>ابتدائی بقایا (روپے):</label><input name="ra" type="number" defaultValue={roznaMchaOpening ? roznaMchaOpening.amount : ''} required />
+                             <label>تاریخ:</label><input name="rd" type="date" defaultValue={roznaMchaOpening ? roznaMchaOpening.date : todayPKT()} required />
+                             <button className="btn btn-green" style={{width:'100%'}}>ابتدائی بقایا محفوظ کریں</button>
+                         </form>
+                         {roznaMchaOpening && <button className="btn btn-gray" style={{width:'100%', marginTop:'5px'}} onClick={()=>{ sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, reminderState, false, drawings, roznaMcha, null); showAlert('ابتدائی بقایا ختم ہو گیا — اب سلسلہ پہلی انٹری سے صفر سے شروع ہوگا۔'); }}>ابتدائی بقایا ختم کریں</button>}
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.19 (v1.19) — آف لائن</p>
+                      </div>
+                    )}
+
+                    {activeTab === 'roznaMcha' && (
+                      <div>
+                        <div style={{display:'flex', gap:'5px', alignItems:'flex-start', marginBottom:'10px'}} className="no-print">
+                          <button className="btn btn-gray" style={{flex:1, padding:'10px'}} onClick={()=>setRoznaDate(KR.addDays(roznaDate, -1))}>◀ پچھلا دن</button>
+                          <input type="date" value={roznaDate} onChange={(e)=>{ if (e.target.value) setRoznaDate(e.target.value); }} style={{flex:1.4}} />
+                          <button className="btn btn-gray" style={{flex:1, padding:'10px'}} onClick={()=>setRoznaDate(KR.addDays(roznaDate, 1))}>اگلا دن ▶</button>
+                          <button className="btn btn-blue" style={{flex:0.7, padding:'10px'}} onClick={()=>setRoznaDate(todayPKT())}>آج</button>
+                        </div>
+                        <div className="dg-summary two">
+                          <div className="dg-cell"><div className="dg-label">ابتدائی بقایا</div><div className="dg-eng">Opening</div><div className="dg-amt" style={{color:'#1d4ed8'}}>Rs {roznaDay.opening.toLocaleString()}</div><div className="dg-sub">{roznaDate}</div></div>
+                          <div className="dg-cell"><div className="dg-label">اختتامی بقایا</div><div className="dg-eng">Closing</div><div className="dg-amt" style={{color: roznaDay.closing >= 0 ? '#159947' : '#d92323'}}>Rs {roznaDay.closing.toLocaleString()}</div><div className="dg-sub">{roznaDate}</div></div>
+                          <div className="dg-cell"><div className="dg-label">کل آمد</div><div className="dg-eng">Total In</div><div className="dg-amt amt-give">Rs {roznaDay.totalIn.toLocaleString()}</div></div>
+                          <div className="dg-cell"><div className="dg-label">کل خرچ</div><div className="dg-eng">Total Out</div><div className="dg-amt amt-get">Rs {roznaDay.totalOut.toLocaleString()}</div></div>
+                        </div>
+                        <p style={{fontSize:'13px', margin:'0 2px 10px', color:'#374151'}}>کسٹمر وصولی اور سپلائر ادائیگی کھاتوں سے خودکار آتی ہیں؛ بل انٹری نہیں آتی۔ کیش سیل اور دیگر خرچ یہاں درج کریں۔ نکاسی الگ ہے، روزنامچہ میں خودکار نہیں آتی۔{roznaMchaOpening ? ' ابتدائی بقایا: Rs ' + roznaMchaOpening.amount.toLocaleString() + ' از ' + roznaMchaOpening.date + (roznaDate < roznaMchaOpening.date ? ' — یہ دن اس تاریخ سے پہلے کا ہے، اس کا سلسلہ الگ ہے۔' : '') : ''}</p>
+                        <div style={{display:'flex', gap:'5px', marginBottom:'10px'}} className="no-print">
+                            <button className="btn btn-green" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'cashSale'})}>+ کیش سیل</button>
+                            <button className="btn btn-red" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'otherExpense'})}>+ دیگر خرچ</button>
+                        </div>
+                        <div className="dg-count">انٹریوں کی تعداد: {roznaDay.lines.length} (All)</div>
+                        <div className="card table-container" style={{padding:'4px'}}>
+                          <table className="dg-table">
+                            <colgroup><col style={{width:'6%'}}/><col style={{width:'42%'}}/><col style={{width:'20%'}}/><col style={{width:'20%'}}/><col style={{width:'12%'}}/></colgroup>
+                            <thead><tr><th>#</th><th>تفصیل</th><th>آمد</th><th>خرچ</th><th className="no-print"></th></tr></thead>
+                            <tbody>
+                              {roznaDay.lines.map((l, idx) => (
+                                <tr key={l.key} className={l.dir==='in' ? 'entry-in' : 'entry-out'}>
+                                  <td className="num-cell" style={{color:'#555'}}>{idx + 1}</td>
+                                  <td>{l.partyName ? <strong>{l.partyName}</strong> : null}{l.partyName && l.note ? ' — ' : ''}{l.note || ''} <span className={l.dir==='in' ? 'chip chip-in' : 'chip chip-out'}>{l.label}</span>{l.manualId ? '' : <span style={{fontSize:'11px', color:'#6b7280'}}> خودکار</span>}</td>
+                                  <td className="num-cell col-give">{l.dir==='in' ? l.amount.toLocaleString() : '-'}</td>
+                                  <td className="num-cell col-get">{l.dir==='out' ? l.amount.toLocaleString() : '-'}</td>
+                                  <td className="no-print" style={{textAlign:'center'}}>
+                                    {l.manualId ? (<span>
+                                      <button className="btn btn-gray icon-btn" onClick={()=>setModal({type:'roznaEntry', kind:l.source, item:roznaMcha.find(x=>x.id===l.manualId)})}>✎</button>
+                                      <button className="btn btn-red icon-btn" onClick={()=>deleteRecord('roznaMcha', l.manualId)}>🗑</button>
+                                    </span>) : <span style={{fontSize:'11px', color:'#6b7280'}}>کھاتے سے</span>}
+                                  </td>
+                                </tr>
+                              ))}
+                              {roznaDay.lines.length === 0 && (
+                                <tr><td colSpan="5" style={{textAlign:'center', color:'#6b7280'}}>اس دن کوئی آمد یا خرچ درج نہیں ہے</td></tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                        <div className="card">
+                          <h3 style={{marginTop:0}}>ماہ کا خلاصہ — {roznaMonth.month}</h3>
+                          <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px', borderBottom:'1px solid #eee'}}><span>ابتدائی بقایا</span><strong style={{color:'#1d4ed8'}}>Rs {roznaMonth.opening.toLocaleString()}</strong></div>
+                          <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px', borderBottom:'1px solid #eee'}}><span>کل آمد ({roznaMonth.count} انٹریاں)</span><strong className="amt-give">Rs {roznaMonth.totalIn.toLocaleString()}</strong></div>
+                          <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px', borderBottom:'1px solid #eee'}}><span>کل خرچ</span><strong className="amt-get">Rs {roznaMonth.totalOut.toLocaleString()}</strong></div>
+                          <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px'}}><span>اختتامی بقایا</span><strong style={{color: roznaMonth.closing >= 0 ? '#159947' : '#d92323'}}>Rs {roznaMonth.closing.toLocaleString()}</strong></div>
+                        </div>
                       </div>
                     )}
 
@@ -3459,6 +3650,32 @@
                 {modal.type === 'addCapAccount' && (
                   <form onSubmit={(e)=>{ e.preventDefault(); sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, [...capitalAccounts, {id:Date.now(), name:e.target.n.value}], capitalLedger, cashLedger); setModal(null); }}>
                     <h3>نیا سرمایہ اکاؤنٹ</h3><input name="n" placeholder="اکاؤنٹ کا نام" required /><button className="btn btn-purple" style={{width:'100%'}}>محفوظ</button><button type="button" onClick={()=>setModal(null)} className="btn btn-gray" style={{width:'100%', marginTop:'5px'}}>کینسل</button>
+                  </form>
+                )}
+
+                {modal.type === 'roznaEntry' && (
+                  <form onSubmit={(e)=>{
+                      e.preventDefault();
+                      const f = new FormData(e.target);
+                      const d = f.get('d'); const a = parseInt(f.get('a'));
+                      const note = String(f.get('note') || '').trim();
+                      if(!a || a <= 0) return showAlert('رقم درست لکھیں');
+                      if(!d) return showAlert('تاریخ لکھیں');
+                      const entry = KR.makeManual(modal.item ? modal.item.id : Date.now(), modal.kind, d, a, note);
+                      const next = KR.upsertManual(roznaMcha, entry);
+                      sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, reminderState, false, drawings, next);
+                      setRoznaDate(d);
+                      setModal(null);
+                  }}>
+                    <h3>{modal.item ? 'روزنامچہ انٹری تبدیل کریں' : (modal.kind === 'cashSale' ? 'کیش سیل درج کریں' : 'دیگر خرچ درج کریں')}</h3>
+                    <label>تاریخ:</label>
+                    <input name="d" type="date" defaultValue={modal.item ? modal.item.date : roznaDate} required />
+                    <label>رقم:</label>
+                    <input name="a" type="number" placeholder="رقم" defaultValue={modal.item ? modal.item.amount : ''} required />
+                    <label>تفصیل / نوٹ:</label>
+                    <input name="note" placeholder={modal.kind === 'cashSale' ? 'مثلاً نقد فروخت' : 'مثلاً کرایہ، بجلی بل، چائے'} defaultValue={modal.item ? (modal.item.note || '') : ''} />
+                    <button className={modal.kind === 'cashSale' ? 'btn btn-green' : 'btn btn-red'} style={{width:'100%'}}>محفوظ</button>
+                    <button type="button" onClick={()=>setModal(null)} className="btn btn-gray" style={{width:'100%', marginTop:'5px'}}>کینسل</button>
                   </form>
                 )}
 
