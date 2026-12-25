@@ -659,6 +659,7 @@
       const [reminderState, setReminderState] = useState({ roundStarted: null, reminded: {} });
       const [reminderShow, setReminderShow] = useState(10);
       const [overdueShow, setOverdueShow] = useState(10); // v1.14: 6-day list rows shown
+      const [promiseShow, setPromiseShow] = useState(10); // v1.15: today's promise list rows shown
       const [lastReminded, setLastReminded] = useState(null);
       const [pdfBusy, setPdfBusy] = useState(false);
 
@@ -666,6 +667,76 @@
       const [viewingCust, setViewingCust] = useState(null);
       const [viewingCap, setViewingCap] = useState(null);
       const [modal, setModal] = useState(null);
+
+      // v1.16 (at his direction 2026-12-25): back returns to the SAME place.
+      // Every tab/detail opening pushes a browser-history entry and saves a
+      // frame {tab, party ids, scrollY}; Android hardware/gesture back (and
+      // the in-app واپس button) pops it, restoring tab, search/filter/sort
+      // (App state never unmounts) and the exact scroll position. Back from
+      // a list goes home; back from home has no entry, so the phone exits
+      // normally. Modal open: back just closes the modal in place.
+      const navStackRef = useRef([]);
+      const navStateRef = useRef({});
+      navStateRef.current = { activeTab, viewingCust, viewingSup, viewingCap, modal, showMore, customers, suppliers, capitalAccounts };
+      const navFrame = () => {
+        const st = navStateRef.current;
+        return {
+          tab: st.activeTab,
+          custId: st.viewingCust ? st.viewingCust.id : null,
+          supId: st.viewingSup ? st.viewingSup.id : null,
+          capId: st.viewingCap ? st.viewingCap.id : null,
+          scrollY: window.scrollY || 0,
+        };
+      };
+      const navPush = (frame) => {
+        navStackRef.current.push(frame || navFrame());
+        try { window.history.pushState({ khataNav: navStackRef.current.length }, ''); } catch (e) {}
+      };
+      const navRestoreScroll = (y) => {
+        const go = () => window.scrollTo(0, y || 0);
+        requestAnimationFrame(go);
+        setTimeout(go, 60);
+        setTimeout(go, 180);
+      };
+      const goTab = (tab) => {
+        const st = navStateRef.current;
+        if (tab === st.activeTab && !st.viewingCust && !st.viewingSup && !st.viewingCap) { setShowMore(false); return; }
+        // Back from any list goes home: reset stack to a single home frame.
+        navStackRef.current = tab === 'home' ? [] : [{ tab: 'home', custId: null, supId: null, capId: null, scrollY: 0 }];
+        try { window.history.pushState({ khataNav: navStackRef.current.length }, ''); } catch (e) {}
+        setViewingCust(null); setViewingSup(null); setViewingCap(null);
+        setActiveTab(tab); setShowMore(false);
+        navRestoreScroll(0);
+      };
+      const openCust = (c) => { navPush(); setViewingSup(null); setViewingCap(null); setViewingCust(c); navRestoreScroll(0); };
+      const openSup = (x) => { navPush(); setViewingCust(null); setViewingCap(null); setViewingSup(x); navRestoreScroll(0); };
+      const openCap = (c) => { navPush(); setViewingCust(null); setViewingSup(null); setViewingCap(c); navRestoreScroll(0); };
+      const goBack = () => {
+        if (navStackRef.current.length > 0) { window.history.back(); }
+        else { setViewingCust(null); setViewingSup(null); setViewingCap(null); }
+      };
+      useEffect(() => {
+        const onPop = () => {
+          const st = navStateRef.current;
+          if (st.modal || st.showMore) {
+            // Back only closes the popup/menu, staying on the same page:
+            // re-push the entry that this back press consumed.
+            setModal(null); setShowMore(false);
+            try { window.history.pushState({ khataNav: navStackRef.current.length }, ''); } catch (e) {}
+            return;
+          }
+          const frame = navStackRef.current.pop();
+          if (!frame) return;
+          setActiveTab(frame.tab);
+          setViewingCust(frame.custId != null ? (st.customers.find(c => c.id === frame.custId) || null) : null);
+          setViewingSup(frame.supId != null ? (st.suppliers.find(x => x.id === frame.supId) || null) : null);
+          setViewingCap(frame.capId != null ? (st.capitalAccounts.find(c => c.id === frame.capId) || null) : null);
+          setShowMore(false);
+          navRestoreScroll(frame.scrollY);
+        };
+        window.addEventListener('popstate', onPop);
+        return () => window.removeEventListener('popstate', onPop);
+      }, []);
       
       const [stockSearch, setStockSearch] = useState('');
       const [supplierSearch, setSupplierSearch] = useState('');
@@ -1264,8 +1335,8 @@
               const goToAccount = () => {
                 setShowMore(false);
                 setViewingCap(null);
-                if (isSup) { setActiveTab('ledger'); setViewingCust(null); setViewingSup(account); }
-                else { setActiveTab('customers'); setViewingSup(null); setViewingCust(account); }
+                if (isSup) { navPush({ tab: 'ledger', custId: null, supId: null, capId: null, scrollY: 0 }); setActiveTab('ledger'); setViewingCust(null); setViewingSup(account); }
+                else { navPush({ tab: 'customers', custId: null, supId: null, capId: null, scrollY: 0 }); setActiveTab('customers'); setViewingSup(null); setViewingCust(account); }
               };
               const failImport = (detail) => {
                 if (settled) return;
@@ -1635,6 +1706,26 @@
         return { c, bal, lp, days };
       }).filter(x => x.lp === null || x.days > 6).sort((a, b) => b.bal - a.bal);
       const overdue6Total = overdue6List.reduce((a, x) => a + x.bal, 0);
+      // v1.15 (at his direction 2026-12-25): promised payment date per
+      // customer + weekly schedule weekday. Daily list "آج کے وعدے" shows
+      // only customers due today (promise date today or weekly weekday
+      // today) with balance > 0; overdue unpaid promises stay, marked.
+      const WEEKDAYS_UR = ['اتوار', 'پیر', 'منگل', 'بدھ', 'جمعرات', 'جمعہ', 'ہفتہ'];
+      const todayWeekday = new Date(todayPKT() + 'T12:00:00').getDay();
+      const promiseList = reminderDebtors.map(({ c, bal }) => {
+        const promiseDue = !!(c.promiseDate && c.promiseDate <= todayPKT());
+        const overdueDays = (c.promiseDate && c.promiseDate < todayPKT())
+          ? Math.round((new Date(todayPKT()) - new Date(c.promiseDate)) / 86400000) : 0;
+        const weeklyDue = (c.weeklyDay !== null && c.weeklyDay !== undefined && Number(c.weeklyDay) === todayWeekday);
+        return { c, bal, promiseDue, overdueDays, weeklyDue };
+      }).filter(x => x.promiseDue || x.weeklyDue).sort((a, b) => b.bal - a.bal);
+      const promiseTotal = promiseList.reduce((a, x) => a + x.bal, 0);
+      const saveCustomerSchedule = (cust, patch) => {
+        const updated = { ...cust, ...patch };
+        const updatedCusts = customers.map(c => c.id === cust.id ? updated : c);
+        sync(storeProfile, suppliers, stock, ledger, stockHistory, updatedCusts, customerLedger, capitalAccounts, capitalLedger, cashLedger);
+        if (viewingCust && viewingCust.id === cust.id) setViewingCust(updated);
+      };
       const saveReminderState = (next) => sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, next);
       const markReminded = (cust) => {
         saveReminderState({ roundStarted: (reminderState && reminderState.roundStarted) || todayPKT(), reminded: { ...remindedMap, [cust.id]: todayPKT() } });
@@ -2088,19 +2179,19 @@
               {!viewingSup && !viewingCust && !viewingCap ? (
                 <>
                   <div className="tab-bar no-print">
-                    <button className={`tab-btn ${activeTab==='home'?'active-tab':''}`} onClick={()=>{setActiveTab('home'); setShowMore(false)}}>ہوم</button>
-                    <button className={`tab-btn ${activeTab==='drawings'?'active-tab':''}`} onClick={()=>{setActiveTab('drawings'); setShowMore(false)}}>نکاسی</button>
-                    <button className={`tab-btn ${activeTab==='ledger'?'active-tab':''}`} onClick={()=>{setActiveTab('ledger'); setShowMore(false)}}>سپلائر</button>
-                    <button className={`tab-btn ${activeTab==='customers'?'active-tab':''}`} onClick={()=>{setActiveTab('customers'); setShowMore(false)}}>کسٹمر</button>
-                    <button className={`tab-btn ${activeTab==='cash'?'active-tab':''}`} onClick={()=>{setActiveTab('cash'); setShowMore(false)}}>کیش بک</button>
+                    <button className={`tab-btn ${activeTab==='home'?'active-tab':''}`} onClick={()=>goTab('home')}>ہوم</button>
+                    <button className={`tab-btn ${activeTab==='drawings'?'active-tab':''}`} onClick={()=>goTab('drawings')}>نکاسی</button>
+                    <button className={`tab-btn ${activeTab==='ledger'?'active-tab':''}`} onClick={()=>goTab('ledger')}>سپلائر</button>
+                    <button className={`tab-btn ${activeTab==='customers'?'active-tab':''}`} onClick={()=>goTab('customers')}>کسٹمر</button>
+                    <button className={`tab-btn ${activeTab==='cash'?'active-tab':''}`} onClick={()=>goTab('cash')}>کیش بک</button>
                     <button className={`tab-btn ${['capital','stuck','settings','reminders'].includes(activeTab)?'active-tab':''}`} onClick={()=>setShowMore(!showMore)}>مزید ☰</button>
                     
                     {showMore && (
                       <div className="more-menu">
-                        <div className="more-item" onClick={()=>{setActiveTab('reminders'); setShowMore(false)}}>📋 ریمائنڈر لسٹ</div>
-                        <div className="more-item" onClick={()=>{setActiveTab('capital'); setShowMore(false)}}>💰 سرمایہ</div>
-                        <div className="more-item" onClick={()=>{setActiveTab('stuck'); setShowMore(false)}}>⚠️ رکے کھاتے</div>
-                        <div className="more-item" onClick={()=>{setActiveTab('settings'); setShowMore(false)}}>⚙️ سیٹنگز</div>
+                        <div className="more-item" onClick={()=>goTab('reminders')}>📋 ریمائنڈر لسٹ</div>
+                        <div className="more-item" onClick={()=>goTab('capital')}>💰 سرمایہ</div>
+                        <div className="more-item" onClick={()=>goTab('stuck')}>⚠️ رکے کھاتے</div>
+                        <div className="more-item" onClick={()=>goTab('settings')}>⚙️ سیٹنگز</div>
                       </div>
                     )}
                   </div>
@@ -2116,27 +2207,31 @@
                             <label htmlFor="khataImportFileHome" className="btn btn-blue" style={{display:'block', width:'100%', boxSizing:'border-box', padding:'14px 12px', fontSize:'18px', opacity: importingAccounts ? 0.6 : 1, pointerEvents: importingAccounts ? 'none' : 'auto'}}>{importingAccounts ? 'درآمد ہو رہا ہے…' : '📥 کھاتے درآمد کریں — فائل منتخب کریں'}</label>
                           </div>
                         )}
-                        <div className="card" style={{border:'2px solid #27ae60', background:'#eafaf1', textAlign:'center', cursor:'pointer'}} onClick={()=>setActiveTab('reminders')}>
+                        <div className="card" style={{border:'2px solid #27ae60', background:'#eafaf1', textAlign:'center', cursor:'pointer'}} onClick={()=>goTab('reminders')}>
                           <h3 style={{margin:'0 0 4px', color:'#1e8449', fontSize:'20px'}}>📋 آج کی ریمائنڈر لسٹ</h3>
                           <div style={{fontSize:'14px'}}>{reminderDebtors.length === 0 ? 'کوئی بقایا والا کسٹمر نہیں' : reminderList.length === 0 ? 'اس راؤنڈ میں تمام کسٹمرز کو یاددہانی ہو چکی ہے ✓' : 'اس راؤنڈ میں ' + reminderList.length + ' کسٹمر باقی ہیں — سب سے زیادہ بقایا والے پہلے'}</div>
                         </div>
-                        <div className="card" style={{border:'2px solid #e67e22', background:'#fdf2e9', textAlign:'center', cursor:'pointer'}} onClick={()=>setActiveTab('reminders')}>
+                        <div className="card" style={{border:'2px solid #8e44ad', background:'#f5eef8', textAlign:'center', cursor:'pointer'}} onClick={()=>goTab('reminders')}>
+                          <h3 style={{margin:'0 0 4px', color:'#6c3483', fontSize:'20px'}}>🤝 آج کے وعدے</h3>
+                          <div style={{fontSize:'14px'}}>{promiseList.length === 0 ? 'آج کسی کسٹمر کا وعدہ نہیں ✓' : promiseList.length + ' کسٹمر — کل بقایا Rs ' + promiseTotal.toLocaleString() + ' (آج وعدے کی تاریخ / ہفتہ وار دن ہے)'}</div>
+                        </div>
+                        <div className="card" style={{border:'2px solid #e67e22', background:'#fdf2e9', textAlign:'center', cursor:'pointer'}} onClick={()=>goTab('reminders')}>
                           <h3 style={{margin:'0 0 4px', color:'#ba4a00', fontSize:'20px'}}>⏰ یاددہانی — 6 دن سے زیادہ</h3>
                           <div style={{fontSize:'14px'}}>{overdue6List.length === 0 ? 'کوئی کسٹمر 6 دن سے زیادہ پرانا نہیں ✓' : overdue6List.length + ' کسٹمر — کل بقایا Rs ' + overdue6Total.toLocaleString() + ' (آخری ادائیگی کو 6 دن سے زیادہ ہو گئے)'}</div>
                         </div>
                         <div className="dg-summary">
-                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>setActiveTab('customers')}><div className="dg-label">کل لینا ہے</div><div className="dg-eng">You'll Get</div><div className="dg-amt amt-get">Rs {totalGetSide.toLocaleString()}</div><div className="dg-sub">{customers.length} کسٹمر</div></div>
-                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>setActiveTab('ledger')}><div className="dg-label">کل دینا ہے</div><div className="dg-eng">You'll Give</div><div className="dg-amt amt-give">Rs {totalGiveSide.toLocaleString()}</div><div className="dg-sub">{suppliers.length} سپلائر</div></div>
+                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('customers')}><div className="dg-label">کل لینا ہے</div><div className="dg-eng">You'll Get</div><div className="dg-amt amt-get">Rs {totalGetSide.toLocaleString()}</div><div className="dg-sub">{customers.length} کسٹمر</div></div>
+                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('ledger')}><div className="dg-label">کل دینا ہے</div><div className="dg-eng">You'll Give</div><div className="dg-amt amt-give">Rs {totalGiveSide.toLocaleString()}</div><div className="dg-sub">{suppliers.length} سپلائر</div></div>
                           <div className="dg-cell"><div className="dg-label">نیٹ بقایا</div><div className="dg-eng">Net Balance</div><div className="dg-amt" style={{color: netKhata >= 0 ? '#159947' : '#d92323'}}>Rs {Math.abs(netKhata).toLocaleString()}</div><div className="dg-sub">{netKhata >= 0 ? 'دینا زیادہ ہے' : 'لینا زیادہ ہے'}</div></div>
                         </div>
                         <div className="dg-summary two">
-                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>setActiveTab('cash')}><div className="dg-label">موجودہ کیش</div><div className="dg-amt" style={{color:'#1d4ed8'}}>Rs {totalCash.toLocaleString()}</div><div className="dg-sub">کیش بک</div></div>
-                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>setActiveTab('drawings')}><div className="dg-label">اس ماہ کی نکاسی</div><div className="dg-amt amt-get">Rs {drawingsThisMonthTotal.toLocaleString()}</div><div className="dg-sub">سرمایہ سے نکاسی</div></div>
+                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('cash')}><div className="dg-label">موجودہ کیش</div><div className="dg-amt" style={{color:'#1d4ed8'}}>Rs {totalCash.toLocaleString()}</div><div className="dg-sub">کیش بک</div></div>
+                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('drawings')}><div className="dg-label">اس ماہ کی نکاسی</div><div className="dg-amt amt-get">Rs {drawingsThisMonthTotal.toLocaleString()}</div><div className="dg-sub">سرمایہ سے نکاسی</div></div>
                         </div>
                         <div className="card">
                           <h3 style={{marginTop:0}}>سب سے زیادہ بقایا والے کسٹمر</h3>
                           {[...customers].map(c => ({c, bal: getCustBal(c.id)})).filter(x => x.bal > 0).sort((a,b) => b.bal - a.bal).slice(0, 5).map(({c, bal}) => (
-                            <div key={c.id} onClick={()=>setViewingCust(c)} style={{display:'flex', justifyContent:'space-between', padding:'8px 4px', borderBottom:'1px solid #eee', cursor:'pointer'}}>
+                            <div key={c.id} onClick={()=>openCust(c)} style={{display:'flex', justifyContent:'space-between', padding:'8px 4px', borderBottom:'1px solid #eee', cursor:'pointer'}}>
                               <span><strong>{c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
                               <span style={{color:'#e74c3c', fontWeight:'bold'}}>{bal.toLocaleString()} Rs</span>
                             </div>
@@ -2146,6 +2241,41 @@
                       </div>
                     )}
 
+                    {activeTab === 'reminders' && (
+                      <div className="card" style={{border:'2px solid #8e44ad'}}>
+                        <h3 style={{marginTop:0, color:'#6c3483'}}>🤝 آج کے وعدے</h3>
+                        {promiseList.length === 0 ? (
+                          <p>آج کسی کسٹمر کے وعدے کی تاریخ یا ہفتہ وار دن نہیں ہے ✓</p>
+                        ) : (
+                          <div>
+                            <p style={{margin:'0 0 8px'}}>کل <strong>{promiseList.length}</strong> کسٹمر، کل بقایا <strong>Rs {promiseTotal.toLocaleString()}</strong>۔ سب سے زیادہ بقایا والے پہلے۔ بٹن دبانے سے یاددہانی میسیج واٹس ایپ بزنس میں تیار کھلے گا، بھیجنا آپ کے ہاتھ میں ہے۔</p>
+                            {promiseList.slice(0, promiseShow).map(({c, bal, overdueDays, weeklyDue}, idx) => (
+                              <div key={c.id} style={{border:'1px solid #d2b4de', borderRadius:'10px', padding:'10px', marginBottom:'8px'}}>
+                                <div style={{display:'flex', justifyContent:'space-between', gap:'8px'}}>
+                                  <span style={{cursor:'pointer'}} onClick={()=>openCust(c)}><strong>{idx + 1}. {c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
+                                  <span style={{color:'#e74c3c', fontWeight:'bold', whiteSpace:'nowrap'}}>{bal.toLocaleString()} Rs</span>
+                                </div>
+                                <div style={{fontSize:'13px', color: overdueDays > 0 ? '#c0392b' : '#555', fontWeight: overdueDays > 0 ? 'bold' : 'normal'}}>
+                                  {overdueDays > 0 ? ('⚠️ وعدہ گزر گیا — وعدے کی تاریخ ' + c.promiseDate + ' (' + overdueDays + ' دن پہلے)') : (c.promiseDate && c.promiseDate === todayPKT() ? ('وعدے کی تاریخ: آج ' + c.promiseDate) : '')}
+                                  {weeklyDue ? ((overdueDays > 0 || (c.promiseDate && c.promiseDate === todayPKT())) ? ' — ' : '') + 'ہفتہ وار شیڈول: ہر ' + WEEKDAYS_UR[todayWeekday] : ''}
+                                </div>
+                                <div style={{fontSize:'13px', color:'#555'}}>{c.phone ? c.phone : 'نمبر نہیں ہے'}</div>
+                                <div style={{display:'flex', gap:'6px', marginTop:'6px'}}>
+                                  {c.phone ? (
+                                    <button type="button" className="btn wa-btn" style={{flex:1, textAlign:'center', boxSizing:'border-box'}} onClick={()=>openWhatsApp(c.phone, reminderMsg(c.name, bal, c.id))}>واٹس ایپ بزنس یاددہانی</button>
+                                  ) : (
+                                    <button className="btn btn-gray" style={{flex:1, opacity:0.6}} disabled>نمبر نہیں ہے</button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                            {promiseList.length > promiseShow && (
+                              <button className="btn btn-gray" style={{width:'100%', padding:'12px'}} onClick={()=>setPromiseShow(promiseShow + 10)}>اگلے 10 دکھائیں (باقی {promiseList.length - promiseShow})</button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {activeTab === 'reminders' && (
                       <div>
                         <div className="card">
@@ -2169,7 +2299,7 @@
                               {reminderList.slice(0, reminderShow).map(({c, bal}, idx) => (
                                 <div key={c.id} style={{border:'1px solid #eee', borderRadius:'10px', padding:'10px', marginBottom:'8px'}}>
                                   <div style={{display:'flex', justifyContent:'space-between', gap:'8px'}}>
-                                    <span style={{cursor:'pointer'}} onClick={()=>setViewingCust(c)}><strong>{idx + 1}. {c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
+                                    <span style={{cursor:'pointer'}} onClick={()=>openCust(c)}><strong>{idx + 1}. {c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
                                     <span style={{color:'#e74c3c', fontWeight:'bold', whiteSpace:'nowrap'}}>{bal.toLocaleString()} Rs</span>
                                   </div>
                                   <div style={{fontSize:'13px', color:'#555'}}>{c.phone ? c.phone : 'نمبر موجود نہیں'}</div>
@@ -2177,7 +2307,7 @@
                                     {c.phone ? (
                                       <button type="button" className="btn wa-btn" style={{flex:1, textAlign:'center', boxSizing:'border-box'}} onClick={()=>openWhatsApp(c.phone, reminderMsg(c.name, bal, c.id))}>واٹس ایپ بزنس یاددہانی</button>
                                     ) : (
-                                      <button className="btn btn-gray" style={{flex:1}} onClick={()=>setViewingCust(c)}>نمبر شامل کریں</button>
+                                      <button className="btn btn-gray" style={{flex:1}} onClick={()=>openCust(c)}>نمبر شامل کریں</button>
                                     )}
                                     <button className="btn btn-blue" style={{flex:1}} onClick={()=>markReminded(c)}>یاددہانی ہو گئی ✓</button>
                                   </div>
@@ -2203,7 +2333,7 @@
                             {overdue6List.slice(0, overdueShow).map(({c, bal, lp, days}, idx) => (
                               <div key={c.id} style={{border:'1px solid #f5cba7', borderRadius:'10px', padding:'10px', marginBottom:'8px'}}>
                                 <div style={{display:'flex', justifyContent:'space-between', gap:'8px'}}>
-                                  <span style={{cursor:'pointer'}} onClick={()=>setViewingCust(c)}><strong>{idx + 1}. {c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
+                                  <span style={{cursor:'pointer'}} onClick={()=>openCust(c)}><strong>{idx + 1}. {c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
                                   <span style={{color:'#e74c3c', fontWeight:'bold', whiteSpace:'nowrap'}}>{bal.toLocaleString()} Rs</span>
                                 </div>
                                 <div style={{fontSize:'13px', color:'#555'}}>
@@ -2269,7 +2399,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.14 (v1.14) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.16 (v1.16) — آف لائن</p>
                       </div>
                     )}
 
@@ -2354,7 +2484,7 @@
                               {filteredSuppliers.map((s, idx) => {
                                 const bal = supBalOf(s.id);
                                 return (
-                                  <tr key={s.id} onClick={()=>setViewingSup(s)} style={{cursor:'pointer'}}>
+                                  <tr key={s.id} onClick={()=>openSup(s)} style={{cursor:'pointer'}}>
                                     <td className="num-cell" style={{color:'#555'}}>{idx + 1}</td>
                                     <td className="party-name">{s.name}</td>
                                     <td className="party-phone">{s.phone || '-'}</td>
@@ -2402,9 +2532,9 @@
                               {shownActiveCustomers.map((c, idx) => {
                                 const bal = getCustBal(c.id);
                                 return (
-                                  <tr key={c.id} onClick={()=>setViewingCust(c)} style={{cursor:'pointer'}}>
+                                  <tr key={c.id} onClick={()=>openCust(c)} style={{cursor:'pointer'}}>
                                     <td className="num-cell" style={{color:'#555'}}>{idx + 1}</td>
-                                    <td className="party-name">{c.name}</td>
+                                    <td className="party-name">{c.name}{(c.promiseDate || (c.weeklyDay !== null && c.weeklyDay !== undefined)) ? (<div style={{fontSize:'12px', color:'#6c3483', fontWeight:'normal'}}>{c.promiseDate ? '🤝 وعدہ: ' + c.promiseDate : ''}{c.promiseDate && (c.weeklyDay !== null && c.weeklyDay !== undefined) ? ' — ' : ''}{(c.weeklyDay !== null && c.weeklyDay !== undefined) ? 'ہفتہ وار: ہر ' + WEEKDAYS_UR[Number(c.weeklyDay)] : ''}</div>) : null}</td>
                                     <td className="party-phone">{c.phone || '-'}</td>
                                     <td className="num-cell col-get">{bal > 0 ? bal.toLocaleString() : '-'}</td>
                                     <td className="num-cell col-give">{bal < 0 ? Math.abs(bal).toLocaleString() : '-'}</td>
@@ -2484,9 +2614,9 @@
                               {filteredStuckCustomers.map((c, idx) => {
                                 const bal = getCustBal(c.id);
                                 return (
-                                  <tr key={c.id} onClick={()=>setViewingCust(c)} style={{cursor:'pointer'}}>
+                                  <tr key={c.id} onClick={()=>openCust(c)} style={{cursor:'pointer'}}>
                                     <td className="num-cell" style={{color:'#555'}}>{idx + 1}</td>
-                                    <td className="party-name">{c.name}</td>
+                                    <td className="party-name">{c.name}{(c.promiseDate || (c.weeklyDay !== null && c.weeklyDay !== undefined)) ? (<div style={{fontSize:'12px', color:'#6c3483', fontWeight:'normal'}}>{c.promiseDate ? '🤝 وعدہ: ' + c.promiseDate : ''}{c.promiseDate && (c.weeklyDay !== null && c.weeklyDay !== undefined) ? ' — ' : ''}{(c.weeklyDay !== null && c.weeklyDay !== undefined) ? 'ہفتہ وار: ہر ' + WEEKDAYS_UR[Number(c.weeklyDay)] : ''}</div>) : null}</td>
                                     <td className="party-phone">{c.phone || '-'}</td>
                                     <td className="num-cell col-get">{bal > 0 ? bal.toLocaleString() : '-'}</td>
                                     <td className="num-cell col-give">{bal < 0 ? Math.abs(bal).toLocaleString() : '-'}</td>
@@ -2529,7 +2659,7 @@
                               {filteredCapitals.map((c, idx) => {
                                 const bal = capitalLedger.filter(l=>l.accountId===c.id).reduce((a,x)=>x.type==='in'?a+x.amount:a-x.amount,0);
                                 return (
-                                  <tr key={c.id} onClick={()=>setViewingCap(c)} style={{cursor:'pointer'}}>
+                                  <tr key={c.id} onClick={()=>openCap(c)} style={{cursor:'pointer'}}>
                                     <td className="num-cell" style={{color:'#555'}}>{idx + 1}</td>
                                     <td className="party-name">{c.name}</td>
                                     <td className={"num-cell " + (bal >= 0 ? 'col-give' : 'col-get')} style={{color: bal >= 0 ? '#159947' : '#d92323'}}>{bal.toLocaleString()}</td>
@@ -2550,7 +2680,7 @@
                 </>
               ) : viewingSup ? (
                 <div className="container">
-                  <button className="btn btn-gray no-print" onClick={()=>setViewingSup(null)}>← واپس</button>
+                  <button className="btn btn-gray no-print" onClick={goBack}>← واپس</button>
                   <div className="card">
                     <div className="party-head">
                       <h3>{viewingSup.name} (سپلائر)</h3>
@@ -2601,7 +2731,7 @@
                 </div>
               ) : viewingCust ? (
                 <div className="container">
-                  <button className="btn btn-gray no-print" onClick={()=>setViewingCust(null)}>← واپس</button>
+                  <button className="btn btn-gray no-print" onClick={goBack}>← واپس</button>
                   <div className="card">
                     <div className="party-head">
                       <h3>{viewingCust.name} {viewingCust.isStuck ? '(رکا کھاتہ)' : ''}</h3>
@@ -2630,6 +2760,22 @@
                       <button className="btn btn-gray no-print" style={{width:'100%', marginTop:'10px'}} onClick={()=>setModal({type:'editName', col:'customer', item:viewingCust})}>واٹس ایپ نمبر شامل کریں</button>
                     )}
                     <button className="btn btn-purple no-print" style={{width:'100%', marginTop:'10px'}} onClick={()=>pdfCustomerStatement(true)}>📄 80mm PDF بنائیں</button>
+                    <div className="no-print" style={{border:'2px solid #8e44ad', background:'#f5eef8', borderRadius:'10px', padding:'10px', marginTop:'10px'}}>
+                      <div style={{fontWeight:'bold', color:'#6c3483', marginBottom:'6px'}}>🤝 وعدہ اور ہفتہ وار شیڈول</div>
+                      <label style={{display:'block', fontSize:'14px', marginBottom:'4px'}}>وعدے کی تاریخ{viewingCust.promiseDate ? ': ' + viewingCust.promiseDate : ' (منتخب نہیں)'}</label>
+                      <div style={{display:'flex', gap:'6px', marginBottom:'8px'}}>
+                        <input type="date" style={{flex:1, padding:'10px', fontSize:'16px'}} value={viewingCust.promiseDate || ''} onChange={(e)=>saveCustomerSchedule(viewingCust, { promiseDate: e.target.value || null })} />
+                        {viewingCust.promiseDate && (
+                          <button className="btn btn-gray" onClick={()=>saveCustomerSchedule(viewingCust, { promiseDate: null })}>تاریخ ختم کریں</button>
+                        )}
+                      </div>
+                      <label style={{display:'block', fontSize:'14px', marginBottom:'4px'}}>ہفتہ وار شیڈول{(viewingCust.weeklyDay !== null && viewingCust.weeklyDay !== undefined) ? ': ہر ' + WEEKDAYS_UR[Number(viewingCust.weeklyDay)] : ' (منتخب نہیں)'}</label>
+                      <select style={{width:'100%', padding:'10px', fontSize:'16px'}} value={(viewingCust.weeklyDay === null || viewingCust.weeklyDay === undefined) ? '' : String(viewingCust.weeklyDay)} onChange={(e)=>saveCustomerSchedule(viewingCust, { weeklyDay: e.target.value === '' ? null : Number(e.target.value) })}>
+                        <option value="">کوئی ہفتہ وار شیڈول نہیں</option>
+                        {WEEKDAYS_UR.map((d, i) => (<option key={i} value={String(i)}>ہر {d}</option>))}
+                      </select>
+                      <div style={{fontSize:'13px', color:'#555', marginTop:'6px'}}>مقررہ تاریخ یا ہفتہ وار دن پر یہ کسٹمر ”آج کے وعدے“ فہرست میں خود آ جائے گا۔</div>
+                    </div>
                     <button className="btn btn-dark no-print" style={{width:'100%', marginTop:'10px'}} onClick={()=>toggleStuckStatus(viewingCust)}>{viewingCust.isStuck ? 'ایکٹو کریں' : 'رکے کھاتوں میں ڈالیں'}</button>
                   </div>
                   {legendCust}
@@ -2660,7 +2806,7 @@
                 </div>
               ) : (
                 <div className="container">
-                  <button className="btn btn-gray no-print" onClick={()=>setViewingCap(null)}>← واپس</button>
+                  <button className="btn btn-gray no-print" onClick={goBack}>← واپس</button>
                   <div className="card">
                     <div className="party-head"><h3>{viewingCap.name}</h3></div>
                     <div className="dg-summary">
