@@ -532,69 +532,123 @@
         return { id: id, kind: kind, date: date, amount: amt(amount), note: String(note || '').trim() };
       };
       
-      // v1.21: PDF data for روزنامچہ — daily / monthly / complete.
-      // Pure: returns plain rows (line + section headers) with running
-      // balance; the UI maps them to PDF cells. Discount entries are
-      // already excluded by deriveLines.
+      // v1.22: PDF data for روزنامچہ — daily / monthly / complete.
+      // Complete (and a month straddling the opening date) includes the
+      // PREVIOUS record too: lines before the set opening-balance date
+      // appear in a clearly labelled سابقہ ریکارڈ section with their own
+      // totals and NO running balance, so they never double-count into
+      // the current chain — opening/closing stay exactly as set.
+      // Pure: returns plain rows (line + section headers); the UI maps
+      // them to PDF cells. Discount entries are excluded by deriveLines.
+      var monthsList = function (lines) {
+        var by = {};
+        (lines || []).forEach(function (l) {
+          var m = l.date.slice(0, 7);
+          by[m] = by[m] || { month: m, count: 0, totalIn: 0, totalOut: 0 };
+          by[m][l.dir === 'in' ? 'totalIn' : 'totalOut'] += l.amount;
+          by[m].count++;
+        });
+        return Object.keys(by).sort().map(function (m) { return by[m]; });
+      };
       var pdfData = function (lines, opening, mode, date, today) {
         var o = normalizeOpening(opening);
+        lines = lines || [];
         var from, to, title, subtitle, fileName;
         if (mode === 'daily') {
           from = date; to = addDays(date, 1);
-          title = 'روزنامچہ — روزانہ'; subtitle = 'تاریخ: ' + date;
+          title = 'روزنامچہ — روزانہ';
+          subtitle = 'تاریخ: ' + date + (o && date < o.date ? ' (سابقہ ریکارڈ)' : '');
           fileName = 'roznamcha-' + date + '.pdf';
         } else if (mode === 'monthly') {
           var month = date.slice(0, 7);
           from = month + '-01';
           var y = Number(month.slice(0, 4)), m = Number(month.slice(5, 7));
           to = (m === 12 ? (y + 1) + '-01' : y + '-' + ('0' + (m + 1)).slice(-2)) + '-01';
-          if (o && o.date > from && o.date < to) from = o.date; // chain starts at opening
-          title = 'روزنامچہ — ماہانہ'; subtitle = 'مہینہ: ' + month;
+          title = 'روزنامچہ — ماہانہ';
+          subtitle = 'مہینہ: ' + month + (o && to <= o.date ? ' (سابقہ ریکارڈ)' : '');
           fileName = 'roznamcha-month-' + month + '.pdf';
         } else {
-          from = o ? o.date : ((lines && lines.length) ? lines[0].date : today);
+          from = lines.length ? lines[0].date : today;
           to = addDays(today, 1);
           title = 'روزنامچہ — مکمل ریکارڈ';
-          subtitle = 'از ' + from + ' تا ' + today;
+          subtitle = 'از ' + from + ' تا ' + today + (o ? ' (سابقہ ریکارڈ سمیت)' : '');
           fileName = 'roznamcha-complete-' + today + '.pdf';
         }
-        var sel = (lines || []).filter(function (l) { return l.date >= from && l.date < to; });
-        var open = balanceBefore(lines, from, opening);
-        var totalIn = 0, totalOut = 0;
-        sel.forEach(function (l) { if (l.dir === 'in') totalIn += l.amount; else totalOut += l.amount; });
-        var rows = [], run = open, n = 0, curGroup = null;
+        var sel = lines.filter(function (l) { return l.date >= from && l.date < to; });
+        // Split at the opening-balance date: before = سابقہ (informational
+        // only), on/after = current chain anchored at the set opening.
+        var prev = [], cur = sel;
+        if (o && mode !== 'daily') {
+          prev = sel.filter(function (l) { return l.date < o.date; });
+          cur = sel.filter(function (l) { return l.date >= o.date; });
+        }
+        var totals = function (arr) {
+          var t = { totalIn: 0, totalOut: 0 };
+          arr.forEach(function (l) { t[l.dir === 'in' ? 'totalIn' : 'totalOut'] += l.amount; });
+          return t;
+        };
+        var prevT = totals(prev), curT = totals(cur);
+        var open, totalIn, totalOut, closing;
+        if (prev.length && !cur.length) {
+          // Whole period is previous record: old chain figures, labelled.
+          open = balanceBefore(lines, from, opening);
+          totalIn = prevT.totalIn; totalOut = prevT.totalOut;
+          closing = open + totalIn - totalOut;
+        } else {
+          open = (o && (mode === 'complete' || prev.length)) ? o.amount : balanceBefore(lines, from, opening);
+          totalIn = curT.totalIn; totalOut = curT.totalOut;
+          closing = open + totalIn - totalOut;
+        }
+        var rows = [], n = 0;
         var groupOf = function (l) { return mode === 'monthly' ? l.date : (mode === 'complete' ? l.date.slice(0, 7) : null); };
-        var groupTotals = {};
-        sel.forEach(function (l) {
-          var g = groupOf(l); if (!g) return;
-          groupTotals[g] = groupTotals[g] || { totalIn: 0, totalOut: 0, count: 0 };
-          groupTotals[g][l.dir === 'in' ? 'totalIn' : 'totalOut'] += l.amount;
-          groupTotals[g].count++;
-        });
-        sel.forEach(function (l) {
-          var g = groupOf(l);
-          if (g && g !== curGroup) {
-            curGroup = g;
-            var gt = groupTotals[g];
-            rows.push({ kind: 'section', text: (mode === 'monthly' ? 'تاریخ: ' : 'مہینہ: ') + g +
-              ' — آمد Rs ' + gt.totalIn.toLocaleString() + '، خرچ Rs ' + gt.totalOut.toLocaleString() +
-              ' (' + gt.count + ' انٹریاں)' });
-          }
-          run += l.dir === 'in' ? l.amount : -l.amount;
-          n++;
-          rows.push({ kind: 'line', n: n, date: l.date, label: l.label,
-            partyName: l.partyName || '', note: l.note || '',
-            amountIn: l.dir === 'in' ? l.amount : 0,
-            amountOut: l.dir === 'out' ? l.amount : 0, balance: run });
-        });
+        var emit = function (arr, withBalance, startBalance, groupPrefix) {
+          var run = startBalance, curGroup = null, groupTotals = {};
+          arr.forEach(function (l) {
+            var g = groupOf(l); if (!g) return;
+            groupTotals[g] = groupTotals[g] || { totalIn: 0, totalOut: 0, count: 0 };
+            groupTotals[g][l.dir === 'in' ? 'totalIn' : 'totalOut'] += l.amount;
+            groupTotals[g].count++;
+          });
+          arr.forEach(function (l) {
+            var g = groupOf(l);
+            if (g && g !== curGroup) {
+              curGroup = g;
+              var gt = groupTotals[g];
+              rows.push({ kind: 'section', text: groupPrefix + (mode === 'monthly' ? 'تاریخ: ' : 'مہینہ: ') + g +
+                ' — آمد Rs ' + gt.totalIn.toLocaleString() + '، خرچ Rs ' + gt.totalOut.toLocaleString() +
+                ' (' + gt.count + ' انٹریاں)' });
+            }
+            if (withBalance) run += l.dir === 'in' ? l.amount : -l.amount;
+            n++;
+            rows.push({ kind: 'line', n: n, date: l.date, label: l.label,
+              partyName: l.partyName || '', note: l.note || '',
+              amountIn: l.dir === 'in' ? l.amount : 0,
+              amountOut: l.dir === 'out' ? l.amount : 0,
+              balance: withBalance ? run : null });
+          });
+          return run;
+        };
+        if (prev.length) {
+          rows.push({ kind: 'section', text: 'سابقہ ریکارڈ — ابتدائی بقایا (' + o.date + ') سے پہلے کی انٹریاں — یہ رقم موجودہ بقایا میں شامل نہیں، صرف معلومات کے لیے ہے' });
+          emit(prev, false, 0, 'سابقہ — ');
+          rows.push({ kind: 'section', text: 'سابقہ ریکارڈ کا مجموعہ — آمد Rs ' + prevT.totalIn.toLocaleString() +
+            '، خرچ Rs ' + prevT.totalOut.toLocaleString() + ' (' + prev.length + ' انٹریاں)' });
+        }
+        if (cur.length || !prev.length) {
+          if (prev.length) rows.push({ kind: 'section', text: 'موجودہ سلسلہ — ابتدائی بقایا Rs ' + o.amount.toLocaleString() + ' از ' + o.date });
+          emit(cur, true, open, '');
+        }
         return { mode: mode, from: from, to: to, title: title, subtitle: subtitle,
           fileName: fileName, opening: open, totalIn: totalIn, totalOut: totalOut,
-          closing: open + totalIn - totalOut, count: sel.length, rows: rows };
+          closing: closing, count: sel.length, rows: rows,
+          hasPrevious: prev.length > 0, prevCount: prev.length,
+          prevTotalIn: prevT.totalIn, prevTotalOut: prevT.totalOut,
+          openingDate: o ? o.date : null, openingAmount: o ? o.amount : null };
       };
       return { LABELS: LABELS, isDate: isDate, isDiscountEntry: isDiscountEntry, normalizeOpening: normalizeOpening,
         deriveLines: deriveLines, balanceBefore: balanceBefore, daySummary: daySummary,
         monthSummary: monthSummary, addDays: addDays, upsertManual: upsertManual,
-        removeManual: removeManual, makeManual: makeManual, pdfData: pdfData };
+        removeManual: removeManual, makeManual: makeManual, pdfData: pdfData, monthsList: monthsList };
     })();
     // [/v119-rozna-helpers]
   </script>
@@ -982,6 +1036,7 @@
       const [roznaMcha, setRoznaMcha] = useState([]); // v1.19 manual روزنامچہ lines only (کیش سیل/دیگر خرچ)
       const [roznaMchaOpening, setRoznaMchaOpening] = useState(null); // v1.19 {amount,date} | null
       const [roznaDate, setRoznaDate] = useState(todayPKT());
+      const [roznaPdfMonth, setRoznaPdfMonth] = useState(todayPKT().slice(0, 7)); // v1.22 selected month for monthly PDF/view
       // Reminder round state, saved inside the same Firebase document so it
       // works across phones: { roundStarted: 'YYYY-MM-DD', reminded: {customerId: 'YYYY-MM-DD'} }
       const [reminderState, setReminderState] = useState({ roundStarted: null, reminded: {} });
@@ -2317,7 +2372,8 @@
       const KR = window.KhataRoznaMcha;
       const roznaLines = KR.deriveLines({ customers, customerLedger, suppliers, ledger, roznaMcha });
       const roznaDay = KR.daySummary(roznaLines, roznaDate, roznaMchaOpening);
-      const roznaMonth = KR.monthSummary(roznaLines, roznaDate.slice(0, 7), roznaMchaOpening);
+      const roznaMonth = KR.monthSummary(roznaLines, roznaPdfMonth, roznaMchaOpening);
+      const roznaMonths = KR.monthsList(roznaLines); // v1.22 months that have record
       const roznaToday = KR.daySummary(roznaLines, todayPKT(), roznaMchaOpening);
       const shownDrawings = drawings
         .filter(d => drawingAllMonths || (d.date || '').startsWith(drawingMonth))
@@ -2679,7 +2735,7 @@
       // v1.21: روزنامچہ PDF — daily / monthly / complete (reuses makePdf;
       // renderPdfPages paginates, so a large complete record is fine).
       const pdfRoznaMcha = (mode) => {
-        const d = KR.pdfData(roznaLines, roznaMchaOpening, mode, roznaDate, todayPKT());
+        const d = KR.pdfData(roznaLines, roznaMchaOpening, mode, mode === 'monthly' ? roznaPdfMonth + '-01' : roznaDate, todayPKT());
         const cols = [
           { label: '#', w: 0.5, align: 'center', num: true },
           { label: 'تاریخ', w: 1.25, align: 'center', num: true },
@@ -2694,13 +2750,15 @@
              pdfCell(((r.partyName ? r.partyName + ' — ' : '') + (r.note ? r.note + ' ' : '') + '(' + r.label + ')')),
              r.amountIn ? pdfCell(fmtNum(r.amountIn), '#1e8449', true) : pdfCell('-', '#999999'),
              r.amountOut ? pdfCell(fmtNum(r.amountOut), '#c0392b', true) : pdfCell('-', '#999999'),
-             cashCell(r.balance)]);
+             r.balance === null ? pdfCell('-', '#999999') : cashCell(r.balance)]);
         makePdf(pdfSpec(d.title, d.subtitle + ' — انٹریوں کی تعداد: ' + d.count + ' (All)', cols, rows, [
+          ...(d.hasPrevious ? [['سابقہ ریکارڈ آمد (موجودہ بقایا میں شامل نہیں)', fmtNum(d.prevTotalIn) + ' Rs', '#6b7280'], ['سابقہ ریکارڈ خرچ (موجودہ بقایا میں شامل نہیں)', fmtNum(d.prevTotalOut) + ' Rs', '#6b7280']] : []),
           ['ابتدائی بقایا', fmtNum(d.opening) + ' Rs', '#1d4ed8'],
           ['کل آمد', fmtNum(d.totalIn) + ' Rs', '#1e8449'],
           ['کل خرچ', fmtNum(d.totalOut) + ' Rs', '#c0392b'],
           ['اختتامی بقایا', fmtNum(d.closing) + ' Rs', d.closing < 0 ? '#c0392b' : '#1e8449']
         ], d.fileName, false, [
+          ...(d.hasPrevious ? [['سابقہ آمد', 'Previous In', 'Rs ' + fmtNum(d.prevTotalIn), '#6b7280'], ['سابقہ خرچ', 'Previous Out', 'Rs ' + fmtNum(d.prevTotalOut), '#6b7280']] : []),
           ['ابتدائی بقایا', 'Opening', 'Rs ' + fmtNum(d.opening), '#1d4ed8'],
           ['کل آمد', 'Total In', 'Rs ' + fmtNum(d.totalIn), '#1e8449'],
           ['کل خرچ', 'Total Out', 'Rs ' + fmtNum(d.totalOut), '#c0392b'],
@@ -3070,7 +3128,7 @@
                              <button className="btn btn-green" style={{width:'100%'}}>ابتدائی بقایا محفوظ کریں</button>
                          </form>
                          {roznaMchaOpening && <button className="btn btn-gray" style={{width:'100%', marginTop:'5px'}} onClick={()=>{ sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, reminderState, false, drawings, roznaMcha, null); showAlert('ابتدائی بقایا ختم ہو گیا — اب سلسلہ پہلی انٹری سے صفر سے شروع ہوگا۔'); }}>ابتدائی بقایا ختم کریں</button>}
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.21 (v1.21) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.22 (v1.22) — آف لائن</p>
                       </div>
                     )}
 
@@ -3093,9 +3151,18 @@
                             <button className="btn btn-green" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'cashSale'})}>+ کیش سیل</button>
                             <button className="btn btn-red" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'otherExpense'})}>+ دیگر خرچ</button>
                         </div>
+                        <div style={{display:'flex', gap:'5px', alignItems:'center', marginBottom:'10px'}} className="no-print">
+                            <span style={{fontSize:'14px', whiteSpace:'nowrap'}}>مہینہ منتخب کریں:</span>
+                            <select value={roznaPdfMonth} onChange={(e)=>setRoznaPdfMonth(e.target.value)} style={{flex:1, padding:'10px', fontSize:'15px'}}>
+                              {[...roznaMonths].reverse().map(mo => (
+                                <option key={mo.month} value={mo.month}>{mo.month} — {mo.count} انٹریاں{roznaMchaOpening && mo.month < roznaMchaOpening.date.slice(0, 7) ? ' (سابقہ ریکارڈ)' : ''}</option>
+                              ))}
+                              {!roznaMonths.some(mo => mo.month === roznaPdfMonth) && <option value={roznaPdfMonth}>{roznaPdfMonth}</option>}
+                            </select>
+                        </div>
                         <div style={{display:'flex', gap:'5px', marginBottom:'10px'}} className="no-print">
                             <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('daily')}>📄 روزانہ PDF</button>
-                            <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('monthly')}>📄 ماہانہ PDF</button>
+                            <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('monthly')}>📄 منتخب مہینے کی PDF</button>
                             <button className="btn btn-purple" style={{flex:1}} disabled={pdfBusy} onClick={()=>pdfRoznaMcha('complete')}>📄 مکمل PDF</button>
                         </div>
                         <div className="dg-count">انٹریوں کی تعداد: {roznaDay.lines.length} (All)</div>
@@ -3128,7 +3195,7 @@
                           </table>
                         </div>
                         <div className="card">
-                          <h3 style={{marginTop:0}}>ماہ کا خلاصہ — {roznaMonth.month}</h3>
+                          <h3 style={{marginTop:0}}>ماہ کا خلاصہ — {roznaMonth.month}{roznaMchaOpening && roznaMonth.month < roznaMchaOpening.date.slice(0, 7) ? ' (سابقہ ریکارڈ — موجودہ بقایا میں شامل نہیں)' : ''}</h3>
                           <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px', borderBottom:'1px solid #eee'}}><span>ابتدائی بقایا</span><strong style={{color:'#1d4ed8'}}>Rs {roznaMonth.opening.toLocaleString()}</strong></div>
                           <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px', borderBottom:'1px solid #eee'}}><span>کل آمد ({roznaMonth.count} انٹریاں)</span><strong className="amt-give">Rs {roznaMonth.totalIn.toLocaleString()}</strong></div>
                           <div style={{display:'flex', justifyContent:'space-between', padding:'6px 4px', borderBottom:'1px solid #eee'}}><span>کل خرچ</span><strong className="amt-get">Rs {roznaMonth.totalOut.toLocaleString()}</strong></div>
