@@ -189,6 +189,16 @@
     .icon-btn { display: block; width: 30px; height: 30px; padding: 0; margin: 2px auto; font-size: 13px; line-height: 1; }
     .wa-icon-btn { display: flex; width: 30px; height: 30px; margin: 2px auto; }
 
+    .photo-attach { border: 2px dashed #8e44ad; background: #f5eef8; border-radius: 10px; padding: 10px; margin: 10px 0; text-align: center; }
+    .photo-attach img { max-width: 100%; max-height: 220px; border-radius: 8px; display: block; margin: 8px auto; }
+    .photo-thumb { width: 46px; height: 46px; object-fit: cover; border-radius: 6px; border: 1px solid #ccc; display: block; margin: 4px auto 0; cursor: pointer; }
+    .photo-badge { display: inline-block; font-size: 13px; cursor: pointer; }
+    .photo-banner { background: #fff7e6; border-bottom: 2px solid #f0b429; color: #7a4d00; padding: 8px 12px; font-size: 14px; line-height: 1.8; text-align: center; }
+    .photo-banner button { margin-right: 8px; padding: 4px 12px; border-radius: 8px; border: 1px solid #b7791f; background: #ffffff; color: #7a4d00; font-family: inherit; font-size: 14px; cursor: pointer; }
+    .photo-viewer { position: fixed; inset: 0; background: rgba(0,0,0,0.92); z-index: 9999; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px; box-sizing: border-box; }
+    .photo-viewer img { max-width: 100%; max-height: 82vh; border-radius: 8px; }
+    .photo-viewer button { margin-top: 14px; padding: 10px 28px; font-size: 17px; }
+
     @media print {
       .no-print { display: none !important; }
       body { background: white !important; }
@@ -272,6 +282,143 @@
       }
       return { FIELDS: FIELDS, clone: clone, eq: eq, revOf: revOf, docHasRecords: docHasRecords, mergeRecords: mergeRecords };
     })();
+  </script>
+  <script>
+    // ---- v1.18 entry-photo helpers (pure functions, no Firebase) ----
+    // Receipt/bill photos are compressed JPEGs stored as SEPARATE Firestore
+    // documents user_data/{uid}/entry_photos/{photoId}; the entry itself
+    // keeps only the small photoId, so the main record document (1MB limit)
+    // does not bloat. Firebase Cloud Storage is not used (it needs the
+    // Blaze billing plan). Photos stay private behind his login.
+    // [v118-photo-helpers]
+    window.KhataPhoto = (function () {
+      var MAX_DIM = 1280;                    // longest side, px
+      var TARGET_LEN = 250 * 1024;           // aim: dataUrl length <= 250KB
+      var HARD_LEN = 900 * 1024;             // hard cap: dataUrl length < 900KB
+      var scaledSize = function (w, h, maxDim) {
+        w = Math.max(1, Math.round(w || 1)); h = Math.max(1, Math.round(h || 1));
+        var m = Math.max(w, h);
+        if (m <= maxDim) return { width: w, height: h };
+        var k = maxDim / m;
+        return { width: Math.max(1, Math.round(w * k)), height: Math.max(1, Math.round(h * k)) };
+      };
+      // Compression ladder: try full size at falling quality first, then
+      // smaller dimensions. The caller encodes each attempt in order and
+      // stops at the first one at/under target.
+      var compressionAttempts = function (w, h) {
+        var tiers = [
+          { dim: 1280, qualities: [0.82, 0.70, 0.58, 0.46] },
+          { dim: 1024, qualities: [0.58, 0.46, 0.36] },
+          { dim: 800,  qualities: [0.52, 0.42, 0.32] },
+          { dim: 640,  qualities: [0.46, 0.36, 0.28] }
+        ];
+        var out = [], seen = {};
+        tiers.forEach(function (t) {
+          var size = scaledSize(w, h, Math.min(t.dim, MAX_DIM));
+          t.qualities.forEach(function (q) {
+            var key = size.width + 'x' + size.height + '@' + q;
+            if (!seen[key]) { seen[key] = 1; out.push({ width: size.width, height: size.height, quality: q }); }
+          });
+        });
+        return out;
+      };
+      var fitsTarget = function (dataUrl) { return !!dataUrl && dataUrl.length <= TARGET_LEN; };
+      var fitsHardCap = function (dataUrl) { return !!dataUrl && dataUrl.length < HARD_LEN; };
+      // Pick from encoded candidates: first at/under target wins; otherwise
+      // the smallest one that is still under the hard cap; else null (the
+      // photo must not be stored at all).
+      var pickCompressed = function (candidates) {
+        var list = (candidates || []).filter(function (c) { return !!c; });
+        for (var i = 0; i < list.length; i++) if (fitsTarget(list[i])) return list[i];
+        var best = null;
+        list.forEach(function (c) { if (fitsHardCap(c) && (!best || c.length < best.length)) best = c; });
+        return best;
+      };
+      var newPhotoId = function (entryId, rand) {
+        var r = (rand !== undefined && rand !== null) ? String(rand)
+          : Math.random().toString(36).slice(2, 10);
+        return 'ph_' + String(entryId) + '_' + r;
+      };
+      var queueKey = function (uid) { return 'khataPhotoQueueV1_' + uid; };
+      // Queue items: {op:'put'|'delete', photoId, entryId, partyKind,
+      // partyId, dataUrl (put only), createdAt, updatedAt, queuedAt}.
+      // One item per photoId: a newer op replaces the older (replace-photo
+      // overwrites a queued upload; delete cancels a queued upload).
+      var enqueue = function (queue, item) {
+        var out = (queue || []).filter(function (x) { return x && x.photoId !== item.photoId; });
+        out.push(item);
+        return out;
+      };
+      var dequeue = function (queue, photoId) {
+        return (queue || []).filter(function (x) { return x && x.photoId !== photoId; });
+      };
+      var validatePut = function (item) {
+        return !!(item && item.op === 'put' && item.photoId && fitsHardCap(item.dataUrl));
+      };
+      var buildPhotoDoc = function (item, nowIso) {
+        return {
+          entryId: item.entryId,
+          partyKind: item.partyKind,
+          partyId: item.partyId,
+          dataUrl: item.dataUrl,
+          createdAt: item.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+      };
+      // Entry copy with photoId set, or cleared when photoId is falsy.
+      var applyPhotoId = function (entry, photoId) {
+        var out = Object.assign({}, entry);
+        if (photoId) out.photoId = photoId; else delete out.photoId;
+        return out;
+      };
+      // Delete-cleanup item for an entry being deleted, or null.
+      var cleanupItemFor = function (entry, partyKind, nowIso) {
+        if (!entry || !entry.photoId) return null;
+        return {
+          op: 'delete', photoId: entry.photoId, entryId: entry.id,
+          partyKind: partyKind,
+          partyId: partyKind === 'customer' ? entry.customerId : entry.supplierId,
+          queuedAt: nowIso
+        };
+      };
+      var isPermissionDenied = function (err) {
+        return !!err && (err.code === 'permission-denied'
+          || /permission[- ]denied|insufficient permissions/i.test(String(err.message || err)));
+      };
+      // Send queued items one by one through sender(item)->Promise.
+      // Successes leave the queue (onSent fires per item so the caller can
+      // persist immediately); the first failure stops the flush and keeps
+      // that item and everything after it queued — nothing is lost, and a
+      // permission-denied (Firestore rules) is reported distinctly.
+      var flushQueue = function (queue, sender, onSent) {
+        var items = (queue || []).slice();
+        var sent = [];
+        var step = function (i) {
+          if (i >= items.length) {
+            return Promise.resolve({ remaining: [], sent: sent, error: null, permissionDenied: false });
+          }
+          var item = items[i];
+          return Promise.resolve().then(function () { return sender(item); }).then(function () {
+            sent.push(item.photoId);
+            if (onSent) onSent(item);
+            return step(i + 1);
+          }).catch(function (err) {
+            return { remaining: items.slice(i), sent: sent, error: err, permissionDenied: isPermissionDenied(err) };
+          });
+        };
+        return step(0);
+      };
+      return {
+        MAX_DIM: MAX_DIM, TARGET_LEN: TARGET_LEN, HARD_LEN: HARD_LEN,
+        scaledSize: scaledSize, compressionAttempts: compressionAttempts,
+        fitsTarget: fitsTarget, fitsHardCap: fitsHardCap, pickCompressed: pickCompressed,
+        newPhotoId: newPhotoId, queueKey: queueKey, enqueue: enqueue, dequeue: dequeue,
+        validatePut: validatePut, buildPhotoDoc: buildPhotoDoc, applyPhotoId: applyPhotoId,
+        cleanupItemFor: cleanupItemFor, isPermissionDenied: isPermissionDenied,
+        flushQueue: flushQueue
+      };
+    })();
+    // [/v118-photo-helpers]
   </script>
   <script type="text/babel">
     const firebaseConfig = { apiKey: "AIzaSyCb7MQuMjkDuDGc0PXFK07xb8eN1_srbGU", authDomain: "farman-93e1d.firebaseapp.com", projectId: "farman-93e1d", storageBucket: "farman-93e1d.firebasestorage.app", messagingSenderId: "838060218283", appId: "1:838060218283:web:92df7394c10ea4212264ee" };
@@ -667,6 +814,8 @@
       const [viewingCust, setViewingCust] = useState(null);
       const [viewingCap, setViewingCap] = useState(null);
       const [modal, setModal] = useState(null);
+      const [photoViewer, setPhotoViewer] = useState(null); // v1.18 full-screen photo dataUrl
+      const [photoDraft, setPhotoDraft] = useState(null); // v1.18 {key, mode:'new'|'remove', dataUrl, busy, error}
 
       // v1.16 (at his direction 2026-12-25): back returns to the SAME place.
       // Every tab/detail opening pushes a browser-history entry and saves a
@@ -677,7 +826,7 @@
       // normally. Modal open: back just closes the modal in place.
       const navStackRef = useRef([]);
       const navStateRef = useRef({});
-      navStateRef.current = { activeTab, viewingCust, viewingSup, viewingCap, modal, showMore, customers, suppliers, capitalAccounts };
+      navStateRef.current = { activeTab, viewingCust, viewingSup, viewingCap, modal, showMore, photoViewer, customers, suppliers, capitalAccounts };
       const navFrame = () => {
         const st = navStateRef.current;
         return {
@@ -718,10 +867,10 @@
       useEffect(() => {
         const onPop = () => {
           const st = navStateRef.current;
-          if (st.modal || st.showMore) {
-            // Back only closes the popup/menu, staying on the same page:
-            // re-push the entry that this back press consumed.
-            setModal(null); setShowMore(false);
+          if (st.modal || st.showMore || st.photoViewer) {
+            // Back only closes the popup/menu/photo, staying on the same
+            // page: re-push the entry that this back press consumed.
+            setModal(null); setShowMore(false); setPhotoViewer(null); setPhotoDraft(null);
             try { window.history.pushState({ khataNav: navStackRef.current.length }, ''); } catch (e) {}
             return;
           }
@@ -800,6 +949,221 @@
       // Print buttons generate a real PDF file (see PDF builders below).
       const askConfirm = (msg, onOk) => setDialog({ msg, onOk });
 
+      // ---- v1.18 entry photos (receipt/bill) ----
+      // Photo docs live at user_data/{uid}/entry_photos/{photoId}; entries
+      // hold only photoId. Uploads go through a localStorage queue keyed by
+      // uid and never block entry sync: the entry saves first, the photo
+      // follows when net/rules allow.
+      const KP = window.KhataPhoto;
+      const PHOTO_RULES_MSG = '📷 تصویر ابھی آن لائن محفوظ نہیں ہو سکی — Firebase میں ایک دفعہ اجازت (Rules) کی سیٹنگ باقی ہے۔ تصویر اس فون میں محفوظ ہے اور انٹری محفوظ ہو گئی ہے۔ سیٹنگ ہو جانے کے بعد تصویر خود بھیج دی جائے گی۔';
+      const [photoCache, setPhotoCache] = useState({}); // photoId -> dataUrl | 'loading' | 'missing' | 'error'
+      const photoCacheRef = useRef({});
+      const [photoQueueCount, setPhotoQueueCount] = useState(0);
+      const [photoMsg, setPhotoMsg] = useState('');
+      const photoQueueRef = useRef([]);
+      const photoQueueUidRef = useRef(null);
+      const photoFlushingRef = useRef(false);
+      const setPhotoCacheEntry = (photoId, value) => {
+        if (value === null) { delete photoCacheRef.current[photoId]; }
+        else photoCacheRef.current[photoId] = value;
+        setPhotoCache({ ...photoCacheRef.current });
+      };
+      const persistPhotoQueue = (uid) => {
+        if (!uid) return false;
+        const okSave = lsSet(KP.queueKey(uid), photoQueueRef.current);
+        setPhotoQueueCount(photoQueueRef.current.length);
+        return okSave;
+      };
+      const loadPhotoQueue = (uid) => {
+        photoQueueUidRef.current = uid;
+        const q = uid ? lsGet(KP.queueKey(uid)) : null;
+        photoQueueRef.current = Array.isArray(q) ? q.filter(x => x && x.photoId) : [];
+        setPhotoQueueCount(photoQueueRef.current.length);
+        // Queued uploads preview immediately from the phone copy.
+        photoQueueRef.current.forEach(item => {
+          if (item.op === 'put' && item.dataUrl) photoCacheRef.current[item.photoId] = item.dataUrl;
+        });
+        setPhotoCache({ ...photoCacheRef.current });
+      };
+      // Returns {ok:true} or {ok:false, quota:true}. On quota failure for an
+      // upload the queue is rolled back so the caller can save the entry
+      // WITHOUT the photo instead of losing the entry.
+      const enqueuePhoto = (item) => {
+        const uid = userRef.current && userRef.current.uid;
+        if (!uid) return { ok: false, quota: false };
+        if (photoQueueUidRef.current !== uid) loadPhotoQueue(uid);
+        if (item.op === 'put' && !KP.validatePut(item)) return { ok: false, quota: false };
+        const prev = photoQueueRef.current;
+        photoQueueRef.current = KP.enqueue(prev, item);
+        if (!persistPhotoQueue(uid)) {
+          if (item.op === 'put') {
+            photoQueueRef.current = prev;
+            setPhotoQueueCount(prev.length);
+            return { ok: false, quota: true };
+          }
+          // Delete items are tiny; keep in memory and try to send now.
+        }
+        if (item.op === 'put') setPhotoCacheEntry(item.photoId, item.dataUrl);
+        if (item.op === 'delete') setPhotoCacheEntry(item.photoId, null);
+        return { ok: true };
+      };
+      const photoDocRef = (uid, photoId) =>
+        db.collection('user_data').doc(uid).collection('entry_photos').doc(photoId);
+      const flushPhotoQueue = () => {
+        const uid = userRef.current && userRef.current.uid;
+        if (!uid || photoFlushingRef.current) return Promise.resolve();
+        if (photoQueueUidRef.current !== uid) loadPhotoQueue(uid);
+        if (photoQueueRef.current.length === 0) return Promise.resolve();
+        if (!navigator.onLine) return Promise.resolve();
+        photoFlushingRef.current = true;
+        const sender = (item) => {
+          const write = item.op === 'delete'
+            ? photoDocRef(uid, item.photoId).delete()
+            : photoDocRef(uid, item.photoId).set(KP.buildPhotoDoc(item, new Date().toISOString()));
+          // Firestore promises can hang on a flaky connection; time out and
+          // keep the item queued (re-sending the same doc id is harmless).
+          return Promise.race([
+            write,
+            new Promise((_, reject) => setTimeout(() => reject(new Error('photo-upload-timeout')), 25000))
+          ]);
+        };
+        return KP.flushQueue(photoQueueRef.current, sender, (item) => {
+          photoQueueRef.current = KP.dequeue(photoQueueRef.current, item.photoId);
+          persistPhotoQueue(uid);
+          if (item.op === 'put') setPhotoCacheEntry(item.photoId, item.dataUrl);
+        }).then(res => {
+          photoFlushingRef.current = false;
+          if (res.permissionDenied) setPhotoMsg(PHOTO_RULES_MSG);
+          else if (res.error) setPhotoMsg('📷 تصویر ابھی نہیں بھیجی جا سکی — فون میں محفوظ ہے، نیٹ آنے پر خود بھیج دی جائے گی۔');
+          else if (photoQueueRef.current.length === 0) setPhotoMsg('');
+        }).catch(() => { photoFlushingRef.current = false; });
+      };
+      const loadPhoto = (photoId) => {
+        const uid = userRef.current && userRef.current.uid;
+        if (!uid || !photoId) return;
+        const cached = photoCacheRef.current[photoId];
+        if (cached) return; // dataUrl, or loading/missing/error already known
+        const queued = photoQueueRef.current.find(x => x.photoId === photoId && x.op === 'put');
+        if (queued && queued.dataUrl) { setPhotoCacheEntry(photoId, queued.dataUrl); return; }
+        if (!navigator.onLine) return; // badge only; retried when back online
+        setPhotoCacheEntry(photoId, 'loading');
+        photoDocRef(uid, photoId).get().then(doc => {
+          if (doc.exists && doc.data() && doc.data().dataUrl) setPhotoCacheEntry(photoId, doc.data().dataUrl);
+          else setPhotoCacheEntry(photoId, 'missing');
+        }).catch(err => {
+          setPhotoCacheEntry(photoId, 'error');
+          if (KP.isPermissionDenied(err)) setPhotoMsg(PHOTO_RULES_MSG);
+        });
+      };
+      const retryPhotos = () => {
+        Object.keys(photoCacheRef.current).forEach(id => {
+          if (photoCacheRef.current[id] === 'error') delete photoCacheRef.current[id];
+        });
+        setPhotoCache({ ...photoCacheRef.current });
+        setPhotoMsg('');
+        flushPhotoQueue();
+      };
+      // Compress a picked/captured image to a JPEG dataUrl: longest side
+      // <=1280px, quality ladder aiming <=250KB, hard cap <900KB.
+      const compressPhotoFile = async (file) => {
+        let bitmap = null, imgEl = null, objUrl = null;
+        try {
+          if (window.createImageBitmap) {
+            try { bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+            catch (e) { bitmap = await createImageBitmap(file); }
+          }
+        } catch (e) { bitmap = null; }
+        let srcW, srcH, src;
+        if (bitmap) { srcW = bitmap.width; srcH = bitmap.height; src = bitmap; }
+        else {
+          objUrl = URL.createObjectURL(file);
+          imgEl = await new Promise((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => reject(new Error('image-load-failed'));
+            im.src = objUrl;
+          });
+          srcW = imgEl.naturalWidth; srcH = imgEl.naturalHeight; src = imgEl;
+        }
+        try {
+          const candidates = [];
+          for (const attempt of KP.compressionAttempts(srcW, srcH)) {
+            const canvas = document.createElement('canvas');
+            canvas.width = attempt.width; canvas.height = attempt.height;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', attempt.quality);
+            candidates.push(dataUrl);
+            if (KP.fitsTarget(dataUrl)) return dataUrl;
+          }
+          const picked = KP.pickCompressed(candidates);
+          if (!picked) throw new Error('photo-too-large');
+          return picked;
+        } finally {
+          if (bitmap && bitmap.close) bitmap.close();
+          if (objUrl) URL.revokeObjectURL(objUrl);
+        }
+      };
+      // Attach/preview/replace/remove block for add+edit entry forms.
+      // Plain function (not a component) so App re-renders cannot remount
+      // it and lose the picked photo; the draft lives in App state.
+      const photoAttachEl = (draftKey, existingPhotoId) => {
+        const draft = (photoDraft && photoDraft.key === draftKey) ? photoDraft : null;
+        const existingUrl = existingPhotoId ? photoCache[existingPhotoId] : null;
+        const preview = draft && draft.mode === 'new' ? draft.dataUrl
+          : draft && draft.mode === 'remove' ? null
+          : (existingUrl && existingUrl.startsWith('data:') ? existingUrl : null);
+        const hasPhoto = !!(preview || (existingPhotoId && !(draft && draft.mode === 'remove')));
+        const inputId = 'photoInput-' + draftKey.replace(/[^a-zA-Z0-9_-]/g, '-');
+        return (
+          <div className="photo-attach">
+            <div style={{fontWeight:'bold'}}>📷 رسید/بل کی تصویر</div>
+            {preview && <img src={preview} alt="رسید/بل" onClick={()=>setPhotoViewer(preview)} />}
+            {existingPhotoId && !preview && !(draft && draft.mode === 'remove') && (
+              <div style={{fontSize:'14px', margin:'6px 0'}}>📷 تصویر لگی ہوئی ہے{existingUrl === 'loading' ? ' — لوڈ ہو رہی ہے…' : ''}</div>
+            )}
+            {draft && draft.error && <div style={{color:'#c81e12', fontSize:'14px'}}>{draft.error}</div>}
+            <input id={inputId} type="file" accept="image/*" style={{position:'absolute', opacity:0, width:'1px', height:'1px'}}
+              onChange={async (e) => {
+                const file = e.target.files && e.target.files[0];
+                e.target.value = '';
+                if (!file) return;
+                setPhotoDraft({ key: draftKey, mode: 'busy', busy: true });
+                try {
+                  const dataUrl = await compressPhotoFile(file);
+                  setPhotoDraft({ key: draftKey, mode: 'new', dataUrl });
+                } catch (err) {
+                  setPhotoDraft({ key: draftKey, mode: 'keep', error: 'تصویر نہیں لگ سکی — دوبارہ کوشش کریں یا چھوٹی تصویر منتخب کریں۔' });
+                }
+              }} />
+            <label htmlFor={inputId} className="btn btn-purple" style={{display:'block', width:'100%', boxSizing:'border-box', opacity: draft && draft.busy ? 0.6 : 1, pointerEvents: draft && draft.busy ? 'none' : 'auto'}}>
+              {draft && draft.busy ? 'تصویر تیار ہو رہی ہے…' : hasPhoto ? '📷 تصویر بدلیں' : '📷 رسید/بل کی تصویر لگائیں'}
+            </label>
+            {hasPhoto && (
+              <button type="button" className="btn btn-red" style={{width:'100%', marginTop:'6px'}}
+                onClick={()=>setPhotoDraft({ key: draftKey, mode: 'remove' })}>تصویر ہٹائیں</button>
+            )}
+            {draft && draft.mode === 'remove' && existingPhotoId && (
+              <button type="button" className="btn btn-gray" style={{width:'100%', marginTop:'6px'}}
+                onClick={()=>setPhotoDraft(null)}>تصویر واپس رکھیں</button>
+            )}
+          </div>
+        );
+      };
+      // Thumbnail/badge inside an entry row (account detail).
+      const photoThumbEl = (entry) => {
+        if (!entry.photoId) return null;
+        const cached = photoCache[entry.photoId];
+        if (cached && cached.startsWith('data:')) {
+          return (<span><span className="photo-badge">📷</span>
+            <img className="photo-thumb no-print" src={cached} alt="رسید/بل" onClick={()=>setPhotoViewer(cached)} /></span>);
+        }
+        return (<span className="photo-badge no-print" title="رسید/بل کی تصویر"
+          onClick={()=>{ setPhotoCacheEntry(entry.photoId, null); loadPhoto(entry.photoId); }}>📷{cached === 'loading' ? '…' : ''}</span>);
+      };
+
       const KO = window.KhataOffline;
       const conflictAlertedRef = useRef(false);
       const applyDocData = (d) => {
@@ -870,7 +1234,7 @@
 
       useEffect(() => {
         let unsubDoc = null;
-        const onOnline = () => { if (pendingRef.current) flushPending(); else setNetState('online'); };
+        const onOnline = () => { if (pendingRef.current) flushPending(); else setNetState('online'); flushPhotoQueue(); };
         const onOffline = () => setNetState('offline');
         window.addEventListener('online', onOnline);
         window.addEventListener('offline', onOffline);
@@ -886,6 +1250,8 @@
           // New sign-in (or sign-out): nothing on screen is trusted yet.
           recordReadyRef.current = false; setRecordReady(false); setRecordLoadError('');
           pendingRef.current = null; setPendingCount(0);
+          photoQueueRef.current = []; photoQueueUidRef.current = null; setPhotoQueueCount(0);
+          photoCacheRef.current = {}; setPhotoCache({}); setPhotoMsg(''); setPhotoViewer(null); setPhotoDraft(null);
           baseRevRef.current = 0; baseDataRef.current = null;
           conflictAlertedRef.current = false;
           clearRecord();
@@ -987,6 +1353,8 @@
               if (!recordReadyRef.current) { setRecordLoadError(err.message); setLoading(false); }
               else setNetState(navigator.onLine ? 'conflict' : 'offline');
             });
+            loadPhotoQueue(u.uid);
+            if (navigator.onLine) setTimeout(() => flushPhotoQueue(), 600);
             if (navigator.onLine && pendingRef.current) setTimeout(() => flushPending(), 500);
           } else {
             setLoading(false);
@@ -1071,7 +1439,15 @@
         if(col === 'drawings') nDraw = nDraw.filter(x=>x.id!==id);
         
         sync(storeProfile, nS, nSt, nL, nSH, nC, nCL, nCap, nCapL, nCash, null, null, reminderState, false, nDraw);
-        
+
+        // v1.18: deleting a customer/supplier entry deletes its photo doc
+        // too (best effort; queued in the photo queue when offline).
+        if (col === 'ledger' || col === 'customerLedger') {
+          const gone = (col === 'ledger' ? ledger : customerLedger).find(x => x.id === id);
+          const cleanup = KP.cleanupItemFor(gone, col === 'customerLedger' ? 'customer' : 'supplier', new Date().toISOString());
+          if (cleanup) { enqueuePhoto(cleanup); flushPhotoQueue(); }
+        }
+
         if(col === 'supplier' && viewingSup && viewingSup.id === id) setViewingSup(null);
         if(col === 'customer' && viewingCust && viewingCust.id === id) setViewingCust(null);
         if(col === 'capital' && viewingCap && viewingCap.id === id) setViewingCap(null);
@@ -1859,6 +2235,12 @@
       (viewingSup ? ledger.filter(l=>l.supplierId===viewingSup.id) : []).slice().sort((a,b)=>new Date(a.date)-new Date(b.date) || a.id-b.id).reduce((acc,l)=>{ const nb = l.type==='bill' ? acc + l.amount : acc - l.amount; supRunning[l.id] = nb; return nb; }, 0);
       const totalCustBill = activeCustLedger.reduce((a,c)=>c.type==='bill'?a+c.amount:a, 0);
       const totalCustPaid = activeCustLedger.reduce((a,c)=>c.type==='payment'?a+c.amount:a, 0);
+      // v1.18: lazy-load photo docs for the open account's entries only
+      // (cached in memory; queued uploads preview from the phone copy).
+      useEffect(() => {
+        const entries = viewingCust ? activeCustLedger : viewingSup ? activeSupLedger : [];
+        entries.forEach(l => { if (l.photoId) loadPhoto(l.photoId); });
+      }, [viewingCust && viewingCust.id, viewingSup && viewingSup.id, customerLedger, ledger, user && user.uid]);
       const custBal = totalCustBill - totalCustPaid;
 
       const activeCapLedger = viewingCap ? capitalLedger.filter(l=>l.accountId===viewingCap.id) : [];
@@ -2216,6 +2598,18 @@
                 {netState === 'conflict' && ('⚠️ ہم وقتی باقی ہے' + (pendingCount > 0 ? ' — ' + pendingCount + ' تبدیلیاں فون میں محفوظ ہیں' : ''))}
                 {(pendingCount > 0 && netState !== 'syncing') && <button onClick={() => flushPending()}>اب ہم وقت کریں</button>}
               </div>
+              {(photoQueueCount > 0 || photoMsg) && (
+                <div className="photo-banner no-print">
+                  {photoMsg || ('📷 ' + photoQueueCount + ' تصویر بھیجنی باقی ہے — نیٹ آنے پر خود بھیج دی جائے گی۔')}
+                  <button onClick={retryPhotos}>اب بھیجیں</button>
+                </div>
+              )}
+              {photoViewer && (
+                <div className="photo-viewer no-print" onClick={()=>setPhotoViewer(null)}>
+                  <img src={photoViewer} alt="رسید/بل کی تصویر" />
+                  <button className="btn btn-gray" onClick={()=>setPhotoViewer(null)}>بند کریں</button>
+                </div>
+              )}
               
               {!viewingSup && !viewingCust && !viewingCap ? (
                 <>
@@ -2440,7 +2834,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.17 (v1.17) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.18 (v1.18) — آف لائن</p>
                       </div>
                     )}
 
@@ -2756,7 +3150,7 @@
                           <tr key={l.id} className={l.type==='bill' ? 'entry-bill' : 'entry-out'}>
                             <td className="num-cell" style={{color:'#555'}}>{activeSupLedger.length - idx}</td>
                             <td className="date-cell">{l.date}</td>
-                            <td>{l.note} <span className={l.type==='bill' ? 'chip chip-bill' : 'chip chip-out'}>{l.type==='bill' ? 'بل' : 'ادائیگی'}</span></td>
+                            <td>{l.note} <span className={l.type==='bill' ? 'chip chip-bill' : 'chip chip-out'}>{l.type==='bill' ? 'بل' : 'ادائیگی'}</span> {photoThumbEl(l)}</td>
                             <td className="num-cell col-give">{l.type==='bill'?l.amount.toLocaleString():'-'}</td>
                             <td className="num-cell col-get">{l.type==='payment'?l.amount.toLocaleString():'-'}</td>
                             <td className="num-cell" style={{color:(supRunning[l.id]||0) > 0 ? '#159947' : '#d92323'}}>{(supRunning[l.id]||0).toLocaleString()}</td>
@@ -2831,7 +3225,7 @@
                           <tr key={l.id} className={l.type==='bill' ? 'entry-bill' : 'entry-in'}>
                             <td className="num-cell" style={{color:'#555'}}>{activeCustLedger.length - idx}</td>
                             <td className="date-cell">{l.date}</td>
-                            <td>{l.note} <span className={l.type==='bill' ? 'chip chip-bill' : 'chip chip-in'}>{l.type==='bill' ? 'بل' : 'وصولی'}</span></td>
+                            <td>{l.note} <span className={l.type==='bill' ? 'chip chip-bill' : 'chip chip-in'}>{l.type==='bill' ? 'بل' : 'وصولی'}</span> {photoThumbEl(l)}</td>
                             <td className="num-cell col-get">{l.type==='bill'?l.amount.toLocaleString():'-'}</td>
                             <td className="num-cell col-give">{l.type==='payment'?l.amount.toLocaleString():'-'}</td>
                             <td className="num-cell" style={{color:(custRunning[l.id]||0) > 0 ? '#d92323' : '#159947'}}>{(custRunning[l.id]||0).toLocaleString()}</td>
@@ -2940,21 +3334,51 @@
                       const n = e.target.n.value;
                       if(!a || a <= 0) return showAlert('رقم درست لکھیں');
                       let nL=ledger, nCL=customerLedger, nCash=cashLedger, nCapL=capitalLedger;
-                      
-                      if(modal.col === 'ledger') nL = nL.map(x=>x.id===modal.item.id ? {...x, date:d, amount:a, note:n} : x);
-                      if(modal.col === 'customerLedger') nCL = nCL.map(x=>x.id===modal.item.id ? {...x, date:d, amount:a, note:n} : x);
+                      // v1.18 photo draft for customer/supplier entries.
+                      const isPartyEntry = modal.col === 'ledger' || modal.col === 'customerLedger';
+                      const draft = (isPartyEntry && photoDraft && photoDraft.key === 'edit-' + modal.col + '-' + modal.item.id) ? photoDraft : null;
+                      if (draft && draft.busy) return showAlert('تصویر تیار ہو رہی ہے، تھوڑا انتظار کریں۔');
+                      let photoItem = null, photoWarning = '';
+                      const applyDraft = (x) => {
+                        let out = { ...x, date:d, amount:a, note:n };
+                        if (draft && draft.mode === 'new') {
+                          // Replace reuses the same photoId (doc overwritten);
+                          // a first photo gets a fresh id.
+                          const pid = x.photoId || KP.newPhotoId(x.id);
+                          photoItem = { op:'put', photoId: pid, entryId: x.id,
+                            partyKind: modal.col === 'customerLedger' ? 'customer' : 'supplier',
+                            partyId: modal.col === 'customerLedger' ? x.customerId : x.supplierId,
+                            dataUrl: draft.dataUrl, createdAt: new Date().toISOString(),
+                            updatedAt: new Date().toISOString(), queuedAt: new Date().toISOString() };
+                          const q = enqueuePhoto(photoItem);
+                          if (q.ok) out = KP.applyPhotoId(out, pid);
+                          else { photoItem = null; photoWarning = '⚠️ فون میں جگہ کم ہے، اس لیے تصویر محفوظ نہیں ہو سکی — انٹری بغیر تصویر کے محفوظ ہو گئی ہے۔'; }
+                        } else if (draft && draft.mode === 'remove' && x.photoId) {
+                          photoItem = KP.cleanupItemFor(x, modal.col === 'customerLedger' ? 'customer' : 'supplier', new Date().toISOString());
+                          if (photoItem) enqueuePhoto(photoItem);
+                          out = KP.applyPhotoId(out, null);
+                        }
+                        return out;
+                      };
+                      if(modal.col === 'ledger') nL = nL.map(x=>x.id===modal.item.id ? applyDraft(x) : x);
+                      if(modal.col === 'customerLedger') nCL = nCL.map(x=>x.id===modal.item.id ? applyDraft(x) : x);
                       if(modal.col === 'cashLedger') nCash = nCash.map(x=>x.id===modal.item.id ? {...x, date:d, amount:a, note:n} : x);
                       if(modal.col === 'capitalLedger') nCapL = nCapL.map(x=>x.id===modal.item.id ? {...x, date:d, amount:a, note:n} : x);
-                      
+
                       sync(storeProfile, suppliers, stock, nL, stockHistory, customers, nCL, capitalAccounts, nCapL, nCash);
+                      if (photoItem) flushPhotoQueue(); // never blocks entry sync
+                      setPhotoDraft(null);
                       setModal(null);
+                      if (photoWarning) showAlert(photoWarning);
                   }}>
                       <h3>انٹری تبدیل کریں</h3>
                       <input name="d" type="date" defaultValue={modal.item.date} required />
                       <input name="a" type="number" defaultValue={modal.item.amount} required />
                       <input name="n" defaultValue={modal.item.note} required />
+                      {(modal.col === 'ledger' || modal.col === 'customerLedger') &&
+                        photoAttachEl('edit-' + modal.col + '-' + modal.item.id, modal.item.photoId || null)}
                       <button className="btn btn-blue" style={{width:'100%'}}>محفوظ</button>
-                      <button type="button" onClick={()=>setModal(null)} className="btn btn-gray" style={{width:'100%', marginTop:'5px'}}>کینسل</button>
+                      <button type="button" onClick={()=>{ setPhotoDraft(null); setModal(null); }} className="btn btn-gray" style={{width:'100%', marginTop:'5px'}}>کینسل</button>
                   </form>
                 )}
 
@@ -3079,14 +3503,33 @@
                         const isCust = modal.type==='addCustEntry';
                         const party = isCust ? viewingCust : viewingSup;
                         const eType = isCust ? (modal.entryType==='bill' ? 'bill' : 'payment') : modal.entryType;
-                        const entry = {id:Date.now(), date:d, amount:a, note:n, type:eType};
+                        let entry = {id:Date.now(), date:d, amount:a, note:n, type:eType};
+                        // v1.18: queue the photo first; if the phone has no
+                        // room for the queue, save the entry WITHOUT the
+                        // photo rather than losing the entry.
+                        const draftKey = 'add-' + modal.type + '-' + party.id;
+                        const draft = (photoDraft && photoDraft.key === draftKey) ? photoDraft : null;
+                        if (draft && draft.busy) return showAlert('تصویر تیار ہو رہی ہے، تھوڑا انتظار کریں۔');
+                        let photoItem = null, photoWarning = '';
+                        if (draft && draft.mode === 'new') {
+                          const pid = KP.newPhotoId(entry.id);
+                          photoItem = { op:'put', photoId: pid, entryId: entry.id,
+                            partyKind: isCust ? 'customer' : 'supplier', partyId: party.id,
+                            dataUrl: draft.dataUrl, createdAt: new Date().toISOString(),
+                            updatedAt: new Date().toISOString(), queuedAt: new Date().toISOString() };
+                          const q = enqueuePhoto(photoItem);
+                          if (q.ok) entry = KP.applyPhotoId(entry, pid);
+                          else { photoItem = null; photoWarning = '\n⚠️ فون میں جگہ کم ہے، اس لیے تصویر محفوظ نہیں ہو سکی — انٹری بغیر تصویر کے محفوظ ہو گئی ہے۔'; }
+                        }
                         if(isCust) sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, [{...entry, customerId:viewingCust.id}, ...customerLedger], capitalAccounts, capitalLedger, cashLedger);
                         else sync(storeProfile, suppliers, stock, [{...entry, supplierId:viewingSup.id}, ...ledger], stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger);
+                        if (photoItem) flushPhotoQueue(); // never blocks entry sync
+                        setPhotoDraft(null);
                         const balAfter = (isCust ? custBal : supBal) + (eType==='bill' ? a : -a);
                         const label = eType==='bill' ? 'بل' : (isCust ? 'وصولی' : 'ادائیگی');
                         setModal(null);
-                        if(party.phone) setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter), waPhone: party.phone, waMsg: receiptMsg(isCust ? 'customer' : 'supplier', party, entry, balAfter) });
-                        else setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter) + '\nاس پارٹی کا واٹس ایپ نمبر درج نہیں ہے، رسید بھیجنے کے لیے نمبر شامل کریں۔', onAddPhone: () => setModal({type:'editName', col: isCust ? 'customer' : 'supplier', item: party}) });
+                        if(party.phone) setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter) + photoWarning, waPhone: party.phone, waMsg: receiptMsg(isCust ? 'customer' : 'supplier', party, entry, balAfter) });
+                        else setDialog({ msg: '✅ انٹری درج ہو گئی ہے۔\n' + label + ': ' + a.toLocaleString() + ' روپے\n' + receiptBalLine(isCust ? 'customer' : 'supplier', balAfter) + photoWarning + '\nاس پارٹی کا واٹس ایپ نمبر درج نہیں ہے، رسید بھیجنے کے لیے نمبر شامل کریں۔', onAddPhone: () => setModal({type:'editName', col: isCust ? 'customer' : 'supplier', item: party}) });
                         return;
                       }
                       setModal(null); 
@@ -3095,8 +3538,10 @@
                     <input name="d" type="date" defaultValue={todayPKT()} required />
                     <input name="a" type="number" placeholder="رقم" required />
                     <input name="n" placeholder="تفصیل" required />
+                    {(modal.type === 'addCustEntry' || modal.type === 'addEntry') &&
+                      photoAttachEl('add-' + modal.type + '-' + (modal.type === 'addCustEntry' ? viewingCust.id : viewingSup.id), null)}
                     <button className="btn btn-blue" style={{width:'100%'}}>محفوظ</button>
-                    <button type="button" onClick={()=>setModal(null)} className="btn btn-gray" style={{width:'100%', marginTop:'5px'}}>کینسل</button>
+                    <button type="button" onClick={()=>{ setPhotoDraft(null); setModal(null); }} className="btn btn-gray" style={{width:'100%', marginTop:'5px'}}>کینسل</button>
                   </form>
                 )}
 
