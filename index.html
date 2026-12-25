@@ -773,6 +773,7 @@
       const localHasRecordsRef = useRef(false);
       const markRecordReady = () => { recordReadyRef.current = true; setRecordReady(true); setLoading(false); };
       const [sortByBal, setSortByBal] = useState(false);
+      const [sortSupByBal, setSortSupByBal] = useState(false);
       // v1.12 offline: status banner + queued offline changes.
       // netState: 'online' | 'offline' | 'syncing' | 'saved' | 'conflict'
       const [netState, setNetState] = useState(navigator.onLine ? 'online' : 'offline');
@@ -1800,10 +1801,50 @@
           setExpandedSup(prev => ({ ...prev, [supName]: !prev[supName] }));
       };
 
+      // v1.17 (at his direction 2026-12-25): customer AND supplier lists
+      // show the accounts with the newest entry first ("کسٹمر اور سپلائر
+      // لسٹ میں پہلے نئی انٹری والے کھاتے دکھائی دے"). Latest entry date
+      // descending; the imported opening-balance entry (note ابتدائی بقایا)
+      // does not count as activity unless it is the account's only entry;
+      // accounts with no entries go last. Ties: bigger balance first,
+      // then name. The بقایا toggle still switches to balance order.
+      // Reminder/6-day/promise lists keep their own balance order.
+      // [v117-sort-helpers]
+      const latestEntryMap = (entries, idKey) => {
+        const real = {}, any = {};
+        (entries || []).forEach(l => {
+          if (!l || !l.date) return;
+          const id = l[idKey];
+          if (!any[id] || l.date > any[id]) any[id] = l.date;
+          if (!(l.note || '').includes('ابتدائی بقایا') && (!real[id] || l.date > real[id])) real[id] = l.date;
+        });
+        const out = {};
+        Object.keys(any).forEach(id => { out[id] = real[id] || any[id]; });
+        return out;
+      };
+      const byNewestEntry = (latestMap, balOf) => (a, b) => {
+        const da = latestMap[a.id] || null, db = latestMap[b.id] || null;
+        if (da && db && da !== db) return da < db ? 1 : -1;
+        if (da && !db) return -1;
+        if (!da && db) return 1;
+        const balDiff = Math.abs(balOf(b.id)) - Math.abs(balOf(a.id));
+        if (balDiff !== 0) return balDiff;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      };
+      const byBalanceDesc = (balOf) => (a, b) => {
+        const balDiff = Math.abs(balOf(b.id)) - Math.abs(balOf(a.id));
+        if (balDiff !== 0) return balDiff;
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      };
+      // [/v117-sort-helpers]
+      const custLatest = latestEntryMap(customerLedger, 'customerId');
+      const supLatest = latestEntryMap(ledger, 'supplierId');
       const filteredSuppliers = suppliers.filter(x => (x.name || '').includes(supplierSearch.trim()) || (x.phone || '').includes(supplierSearch.trim()));
+      const shownSuppliers = [...filteredSuppliers].sort(sortSupByBal ? byBalanceDesc(supBalOf) : byNewestEntry(supLatest, supBalOf));
       const filteredActiveCustomers = activeCustomers.filter(x => (x.name || '').includes(custSearch.trim()) || (x.phone || '').includes(custSearch.trim()));
-      const shownActiveCustomers = sortByBal ? [...filteredActiveCustomers].sort((a,b) => getCustBal(b.id) - getCustBal(a.id)) : filteredActiveCustomers;
+      const shownActiveCustomers = [...filteredActiveCustomers].sort(sortByBal ? byBalanceDesc(getCustBal) : byNewestEntry(custLatest, getCustBal));
       const filteredStuckCustomers = stuckCustomers.filter(x => (x.name || '').includes(stuckSearch.trim()) || (x.phone || '').includes(stuckSearch.trim()));
+      const shownStuckCustomers = [...filteredStuckCustomers].sort(byNewestEntry(custLatest, getCustBal));
       const filteredCapitals = capitalAccounts.filter(x => (x.name || '').includes(capSearch.trim()) || (x.phone || '').includes(capSearch.trim()));
 
       const activeSupLedger = viewingSup ? ledger.filter(l=>l.supplierId===viewingSup.id) : [];
@@ -1922,7 +1963,7 @@
         ], rows, [['کل مالیت', fmtNum(sum) + ' Rs', '#1a5276']], 'stock-list-' + todayPKT() + '.pdf'));
       };
       const pdfSuppliersList = () => {
-        const data = filteredSuppliers.map(s => ({ s, bal: supBalOf(s.id) }));
+        const data = shownSuppliers.map(s => ({ s, bal: supBalOf(s.id) }));
         const get = data.reduce((a, x) => a + (x.bal < 0 ? -x.bal : 0), 0);
         const give = data.reduce((a, x) => a + (x.bal > 0 ? x.bal : 0), 0);
         makePdf(pdfSpec('سپلائر لسٹ', 'پارٹیوں کی تعداد: ' + data.length + ' (All)', [
@@ -1956,7 +1997,7 @@
           'customers-list-' + todayPKT() + '.pdf', false, dgSummaryPdf(get, give)));
       };
       const pdfStuckList = () => {
-        const data = filteredStuckCustomers.map(c => ({ c, bal: getCustBal(c.id) }));
+        const data = shownStuckCustomers.map(c => ({ c, bal: getCustBal(c.id) }));
         const get = data.reduce((a, x) => a + (x.bal > 0 ? x.bal : 0), 0);
         const give = data.reduce((a, x) => a + (x.bal < 0 ? -x.bal : 0), 0);
         makePdf(pdfSpec('رکے کھاتے لسٹ', 'پارٹیوں کی تعداد: ' + data.length + ' (All)', [
@@ -2399,7 +2440,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.16 (v1.16) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.17 (v1.17) — آف لائن</p>
                       </div>
                     )}
 
@@ -2465,7 +2506,7 @@
                             <button className="btn btn-purple" style={{flex:1}} onClick={pdfSuppliersList}>📄 PDF لسٹ</button>
                             <button className="btn btn-blue" style={{flex:1}} onClick={()=>{
                                 const headers = ['سپلائر کا نام', 'بقایا رقم'];
-                                const data = filteredSuppliers.map(s => {
+                                const data = shownSuppliers.map(s => {
                                     const bal = ledger.filter(l=>l.supplierId===s.id).reduce((a,c)=>c.type==='bill'?a+c.amount:a-c.amount,0);
                                     return [s.name, bal];
                                 });
@@ -2475,13 +2516,14 @@
 
                         <button className="btn btn-blue no-print" style={{width:'100%', marginBottom:'10px'}} onClick={()=>setModal({type:'addSup'})}>+ نیا سپلائر</button>
                         <input type="text" className="search-input" placeholder="تلاش..." value={supplierSearch} onChange={(e)=>setSupplierSearch(e.target.value)} />
-                        <div className="dg-count">پارٹیوں کی تعداد: {filteredSuppliers.length} (All)</div>
+                        <button className="btn btn-gray no-print" style={{width:'100%', marginBottom:'10px'}} onClick={()=>setSortSupByBal(!sortSupByBal)}>{sortSupByBal ? 'نئی انٹری والے پہلے دکھائیں' : 'بقایا زیادہ والے پہلے دکھائیں'}</button>
+                        <div className="dg-count">پارٹیوں کی تعداد: {shownSuppliers.length} (All)</div>
                         <div className="card table-container" style={{padding:'4px'}}>
                           <table className="dg-table">
                             <colgroup><col style={{width:'6%'}}/><col style={{width:'27%'}}/><col style={{width:'20%'}}/><col style={{width:'19%'}}/><col style={{width:'19%'}}/><col style={{width:'9%'}}/></colgroup>
                             <thead><tr><th>#</th><th>سپلائر</th><th>تفصیل</th><th>لینا ہے</th><th>دینا ہے</th><th className="no-print"></th></tr></thead>
                             <tbody>
-                              {filteredSuppliers.map((s, idx) => {
+                              {shownSuppliers.map((s, idx) => {
                                 const bal = supBalOf(s.id);
                                 return (
                                   <tr key={s.id} onClick={()=>openSup(s)} style={{cursor:'pointer'}}>
@@ -2515,14 +2557,14 @@
                             <button className="btn btn-purple" style={{flex:1}} onClick={pdfCustomersList}>📄 PDF لسٹ</button>
                             <button className="btn btn-blue" style={{flex:1}} onClick={()=>{
                                 const headers = ['کسٹمر کا نام', 'بقایا رقم'];
-                                const data = filteredActiveCustomers.map(c => [c.name, getCustBal(c.id)]);
+                                const data = shownActiveCustomers.map(c => [c.name, getCustBal(c.id)]);
                                 exportToExcel(headers, data, 'Customers_List');
                             }}>ایکسل ڈاؤنلوڈ</button>
                         </div>
 
                         <button className="btn btn-blue no-print" style={{width:'100%', marginBottom:'10px'}} onClick={()=>setModal({type:'addCust'})}>+ نیا کسٹمر</button>
                         <input type="text" className="search-input" placeholder="نام یا نمبر تلاش کریں..." value={custSearch} onChange={(e)=>setCustSearch(e.target.value)} />
-                        <button className="btn btn-gray no-print" style={{width:'100%', marginBottom:'10px'}} onClick={()=>setSortByBal(!sortByBal)}>{sortByBal ? 'اصل ترتیب دکھائیں' : 'بقایا زیادہ والے پہلے دکھائیں'}</button>
+                        <button className="btn btn-gray no-print" style={{width:'100%', marginBottom:'10px'}} onClick={()=>setSortByBal(!sortByBal)}>{sortByBal ? 'نئی انٹری والے پہلے دکھائیں' : 'بقایا زیادہ والے پہلے دکھائیں'}</button>
                         <div className="dg-count">پارٹیوں کی تعداد: {shownActiveCustomers.length} (All)</div>
                         <div className="card table-container" style={{padding:'4px'}}>
                           <table className="dg-table">
@@ -2600,18 +2642,18 @@
                             <button className="btn btn-purple" style={{flex:1}} onClick={pdfStuckList}>📄 PDF لسٹ</button>
                             <button className="btn btn-blue" style={{flex:1}} onClick={()=>{
                                 const headers = ['کسٹمر کا نام', 'پھنسی رقم'];
-                                const data = filteredStuckCustomers.map(c => [c.name, getCustBal(c.id)]);
+                                const data = shownStuckCustomers.map(c => [c.name, getCustBal(c.id)]);
                                 exportToExcel(headers, data, 'Stuck_Customers_List');
                             }}>ایکسل ڈاؤنلوڈ</button>
                         </div>
 
-                        <div className="dg-count">پارٹیوں کی تعداد: {filteredStuckCustomers.length} (All)</div>
+                        <div className="dg-count">پارٹیوں کی تعداد: {shownStuckCustomers.length} (All)</div>
                         <div className="card table-container" style={{padding:'4px'}}>
                           <table className="dg-table">
                             <colgroup><col style={{width:'6%'}}/><col style={{width:'27%'}}/><col style={{width:'20%'}}/><col style={{width:'19%'}}/><col style={{width:'19%'}}/><col style={{width:'9%'}}/></colgroup>
                             <thead><tr><th>#</th><th>کسٹمر</th><th>تفصیل</th><th>لینا ہے</th><th>دینا ہے</th><th className="no-print"></th></tr></thead>
                             <tbody>
-                              {filteredStuckCustomers.map((c, idx) => {
+                              {shownStuckCustomers.map((c, idx) => {
                                 const bal = getCustBal(c.id);
                                 return (
                                   <tr key={c.id} onClick={()=>openCust(c)} style={{cursor:'pointer'}}>
