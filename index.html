@@ -658,6 +658,7 @@
       // works across phones: { roundStarted: 'YYYY-MM-DD', reminded: {customerId: 'YYYY-MM-DD'} }
       const [reminderState, setReminderState] = useState({ roundStarted: null, reminded: {} });
       const [reminderShow, setReminderShow] = useState(10);
+      const [overdueShow, setOverdueShow] = useState(10); // v1.14: 6-day list rows shown
       const [lastReminded, setLastReminded] = useState(null);
       const [pdfBusy, setPdfBusy] = useState(false);
 
@@ -1618,6 +1619,22 @@
       const remindedMap = (reminderState && reminderState.reminded) || {};
       const reminderDebtors = customers.map(c => ({ c, bal: getCustBal(c.id) })).filter(x => x.bal > 0);
       const reminderList = reminderDebtors.filter(x => !remindedMap[x.c.id]).sort((a,b) => b.bal - a.bal);
+      // v1.14 (at his direction 2026-12-25): customers whose last payment was
+      // more than 6 days ago (exactly 6 days is NOT included), plus customers
+      // with a balance but no payment entry at all. Sorted by balance desc.
+      // Reminders still open prefilled in WhatsApp Business for him to send
+      // himself — nothing is auto-sent.
+      const lastPaymentOf = (custId) => {
+        const pays = customerLedger.filter(l => l.customerId === custId && l.type === 'payment' && l.date)
+          .slice().sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+        return pays.length ? pays[pays.length - 1] : null;
+      };
+      const overdue6List = reminderDebtors.map(({ c, bal }) => {
+        const lp = lastPaymentOf(c.id);
+        const days = lp ? Math.round((new Date(todayPKT()) - new Date(lp.date)) / 86400000) : null;
+        return { c, bal, lp, days };
+      }).filter(x => x.lp === null || x.days > 6).sort((a, b) => b.bal - a.bal);
+      const overdue6Total = overdue6List.reduce((a, x) => a + x.bal, 0);
       const saveReminderState = (next) => sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, next);
       const markReminded = (cust) => {
         saveReminderState({ roundStarted: (reminderState && reminderState.roundStarted) || todayPKT(), reminded: { ...remindedMap, [cust.id]: todayPKT() } });
@@ -2103,6 +2120,10 @@
                           <h3 style={{margin:'0 0 4px', color:'#1e8449', fontSize:'20px'}}>📋 آج کی ریمائنڈر لسٹ</h3>
                           <div style={{fontSize:'14px'}}>{reminderDebtors.length === 0 ? 'کوئی بقایا والا کسٹمر نہیں' : reminderList.length === 0 ? 'اس راؤنڈ میں تمام کسٹمرز کو یاددہانی ہو چکی ہے ✓' : 'اس راؤنڈ میں ' + reminderList.length + ' کسٹمر باقی ہیں — سب سے زیادہ بقایا والے پہلے'}</div>
                         </div>
+                        <div className="card" style={{border:'2px solid #e67e22', background:'#fdf2e9', textAlign:'center', cursor:'pointer'}} onClick={()=>setActiveTab('reminders')}>
+                          <h3 style={{margin:'0 0 4px', color:'#ba4a00', fontSize:'20px'}}>⏰ یاددہانی — 6 دن سے زیادہ</h3>
+                          <div style={{fontSize:'14px'}}>{overdue6List.length === 0 ? 'کوئی کسٹمر 6 دن سے زیادہ پرانا نہیں ✓' : overdue6List.length + ' کسٹمر — کل بقایا Rs ' + overdue6Total.toLocaleString() + ' (آخری ادائیگی کو 6 دن سے زیادہ ہو گئے)'}</div>
+                        </div>
                         <div className="dg-summary">
                           <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>setActiveTab('customers')}><div className="dg-label">کل لینا ہے</div><div className="dg-eng">You'll Get</div><div className="dg-amt amt-get">Rs {totalGetSide.toLocaleString()}</div><div className="dg-sub">{customers.length} کسٹمر</div></div>
                           <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>setActiveTab('ledger')}><div className="dg-label">کل دینا ہے</div><div className="dg-eng">You'll Give</div><div className="dg-amt amt-give">Rs {totalGiveSide.toLocaleString()}</div><div className="dg-sub">{suppliers.length} سپلائر</div></div>
@@ -2171,6 +2192,41 @@
                       </div>
                     )}
 
+                    {activeTab === 'reminders' && (
+                      <div className="card" style={{border:'2px solid #e67e22'}}>
+                        <h3 style={{marginTop:0, color:'#ba4a00'}}>⏰ یاددہانی — 6 دن سے زیادہ</h3>
+                        {overdue6List.length === 0 ? (
+                          <p>کوئی کسٹمر ایسا نہیں جس کی آخری ادائیگی کو 6 دن سے زیادہ ہو گئے ہوں ✓</p>
+                        ) : (
+                          <div>
+                            <p style={{margin:'0 0 8px'}}>کل <strong>{overdue6List.length}</strong> کسٹمر، کل بقایا <strong>Rs {overdue6Total.toLocaleString()}</strong>۔ سب سے زیادہ بقایا والے پہلے۔ بٹن دبانے سے یاددہانی میسیج واٹس ایپ بزنس میں تیار کھلے گا، بھیجنا آپ کے ہاتھ میں ہے۔</p>
+                            {overdue6List.slice(0, overdueShow).map(({c, bal, lp, days}, idx) => (
+                              <div key={c.id} style={{border:'1px solid #f5cba7', borderRadius:'10px', padding:'10px', marginBottom:'8px'}}>
+                                <div style={{display:'flex', justifyContent:'space-between', gap:'8px'}}>
+                                  <span style={{cursor:'pointer'}} onClick={()=>setViewingCust(c)}><strong>{idx + 1}. {c.name}</strong>{c.isStuck ? ' (رکا کھاتہ)' : ''}</span>
+                                  <span style={{color:'#e74c3c', fontWeight:'bold', whiteSpace:'nowrap'}}>{bal.toLocaleString()} Rs</span>
+                                </div>
+                                <div style={{fontSize:'13px', color:'#555'}}>
+                                  {lp ? ('آخری ادائیگی: ' + lp.date + ' — ' + (Number(lp.amount) || 0).toLocaleString() + ' روپے (' + days + ' دن پہلے)') : 'ابھی تک کوئی ادائیگی نہیں'}
+                                </div>
+                                <div style={{fontSize:'13px', color:'#555'}}>{c.phone ? c.phone : 'نمبر نہیں ہے'}</div>
+                                <div style={{display:'flex', gap:'6px', marginTop:'6px'}}>
+                                  {c.phone ? (
+                                    <button type="button" className="btn wa-btn" style={{flex:1, textAlign:'center', boxSizing:'border-box'}} onClick={()=>openWhatsApp(c.phone, reminderMsg(c.name, bal, c.id))}>واٹس ایپ بزنس یاددہانی</button>
+                                  ) : (
+                                    <button className="btn btn-gray" style={{flex:1, opacity:0.6}} disabled>نمبر نہیں ہے</button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                            {overdue6List.length > overdueShow && (
+                              <button className="btn btn-gray" style={{width:'100%', padding:'12px'}} onClick={()=>setOverdueShow(overdueShow + 10)}>اگلے 10 دکھائیں (باقی {overdue6List.length - overdueShow})</button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {activeTab === 'settings' && (
                       <div className="card">
                          <div style={{border:'2px solid #3498db', borderRadius:'10px', padding:'12px', background:'#eaf4fd'}}>
@@ -2213,7 +2269,7 @@
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.13 (v1.13) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.14 (v1.14) — آف لائن</p>
                       </div>
                     )}
 
