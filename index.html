@@ -435,6 +435,14 @@
       var isDate = function (d) { return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d); };
       var amt = function (x) { var n = Number(x); return isFinite(n) ? n : 0; };
       var LABELS = { customer: 'کسٹمر وصولی', cashSale: 'کیش سیل', supplier: 'سپلائر ادائیگی', otherExpense: 'دیگر خرچ' };
+      // v1.20: a رعایت (discount) payment entry only adjusts the account
+      // balance — no cash moves, so it never posts to روزنامچہ. Such
+      // entries are type 'payment' with رعایت/discount in the note
+      // (e.g. the Rs 770 Crown رعایت adjustment).
+      var isDiscountEntry = function (e) {
+        var note = String((e && e.note) || '');
+        return note.indexOf('رعایت') !== -1 || /discount/i.test(note);
+      };
       var normalizeOpening = function (o) {
         if (!o || typeof o !== 'object' || Array.isArray(o) || !isDate(o.date)) return null;
         return { amount: amt(o.amount), date: o.date };
@@ -446,13 +454,13 @@
         (rec.suppliers || []).forEach(function (x) { if (x) supName[x.id] = x.name || ''; });
         var lines = [];
         (rec.customerLedger || []).forEach(function (e) {
-          if (!e || e.type !== 'payment' || !isDate(e.date) || !(amt(e.amount) > 0)) return;
+          if (!e || e.type !== 'payment' || isDiscountEntry(e) || !isDate(e.date) || !(amt(e.amount) > 0)) return;
           lines.push({ key: 'c:' + e.id, date: e.date, amount: amt(e.amount), dir: 'in',
             source: 'customer', label: LABELS.customer, partyName: custName[e.customerId] || 'کسٹمر',
             note: e.note || '', entryId: e.id, manualId: null, sortId: amt(e.id) });
         });
         (rec.ledger || []).forEach(function (e) {
-          if (!e || e.type !== 'payment' || !isDate(e.date) || !(amt(e.amount) > 0)) return;
+          if (!e || e.type !== 'payment' || isDiscountEntry(e) || !isDate(e.date) || !(amt(e.amount) > 0)) return;
           lines.push({ key: 's:' + e.id, date: e.date, amount: amt(e.amount), dir: 'out',
             source: 'supplier', label: LABELS.supplier, partyName: supName[e.supplierId] || 'سپلائر',
             note: e.note || '', entryId: e.id, manualId: null, sortId: amt(e.id) });
@@ -523,7 +531,7 @@
       var makeManual = function (id, kind, date, amount, note) {
         return { id: id, kind: kind, date: date, amount: amt(amount), note: String(note || '').trim() };
       };
-      return { LABELS: LABELS, isDate: isDate, normalizeOpening: normalizeOpening,
+      return { LABELS: LABELS, isDate: isDate, isDiscountEntry: isDiscountEntry, normalizeOpening: normalizeOpening,
         deriveLines: deriveLines, balanceBefore: balanceBefore, daySummary: daySummary,
         monthSummary: monthSummary, addDays: addDays, upsertManual: upsertManual,
         removeManual: removeManual, makeManual: makeManual };
@@ -961,6 +969,7 @@
         setTimeout(go, 180);
       };
       const goTab = (tab) => {
+        if (tab === 'cash') tab = 'roznaMcha'; // v1.20 Cash Book hidden
         const st = navStateRef.current;
         if (tab === st.activeTab && !st.viewingCust && !st.viewingSup && !st.viewingCap) { setShowMore(false); return; }
         // Back from any list goes home: reset stack to a single home frame.
@@ -989,7 +998,7 @@
           }
           const frame = navStackRef.current.pop();
           if (!frame) return;
-          setActiveTab(frame.tab);
+          setActiveTab(frame.tab === 'cash' ? 'roznaMcha' : frame.tab); // v1.20 Cash Book hidden
           setViewingCust(frame.custId != null ? (st.customers.find(c => c.id === frame.custId) || null) : null);
           setViewingSup(frame.supId != null ? (st.suppliers.find(x => x.id === frame.supId) || null) : null);
           setViewingCap(frame.capId != null ? (st.capitalAccounts.find(c => c.id === frame.capId) || null) : null);
@@ -1625,7 +1634,7 @@
           '⚠️ تمام کسٹمر اور سپلائر کھاتے ختم ہو جائیں گے:\n' +
           '• کسٹمر: ' + cCount + ' (انٹریز: ' + cEntries + ')\n' +
           '• سپلائر: ' + sCount + ' (انٹریز: ' + sEntries + ')\n\n' +
-          'اسٹاک، کیش بک اور سرمایہ محفوظ رہے گا۔\n' +
+          'اسٹاک اور سرمایہ محفوظ رہے گا۔\n' +
           'ختم کرنے سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔\n' +
           'یہ عمل واپس نہیں ہو سکتا۔ کیا آپ واقعی ختم کرنا چاہتے ہیں؟',
           () => {
@@ -1640,7 +1649,7 @@
                   '• کسٹمر ختم: ' + cCount + ' (انٹریز: ' + cEntries + ')\n' +
                   '• سپلائر ختم: ' + sCount + ' (انٹریز: ' + sEntries + ')\n\n' +
                   'پورے کھاتے کا بیک اپ ڈاؤن لوڈ ہو چکا ہے، اسے محفوظ رکھیں۔\n' +
-                  'اسٹاک، کیش بک اور سرمایہ ویسے کا ویسا موجود ہے۔');
+                  'اسٹاک اور سرمایہ ویسے کا ویسا موجود ہے۔');
               },
               () => setDeletingAccounts(false), { roundStarted: todayPKT(), reminded: {} });
           });
@@ -1675,7 +1684,7 @@
             '• کسٹمر: ' + cCount + ' (انٹریز: ' + cEntries + ')\n' +
             '• سپلائر: ' + sCount + ' (انٹریز: ' + sEntries + ')\n\n' +
             '⚠️ موجودہ کسٹمر اور سپلائر کھاتے ان نئے کھاتوں سے بدل جائیں گے۔\n' +
-            'اسٹاک، کیش بک اور سرمایہ ویسے کا ویسا محفوظ رہے گا۔\n' +
+            'اسٹاک اور سرمایہ ویسے کا ویسا محفوظ رہے گا۔\n' +
             'درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔\n' +
             'کیا آپ واقعی درآمد کرنا چاہتے ہیں؟',
             () => {
@@ -1690,7 +1699,7 @@
                     '• کسٹمر: ' + cCount + ' (انٹریز: ' + cEntries + ')\n' +
                     '• سپلائر: ' + sCount + ' (انٹریز: ' + sEntries + ')\n\n' +
                     'درآمد سے پہلے کا بیک اپ ڈاؤن لوڈ ہو چکا ہے، اسے محفوظ رکھیں۔\n' +
-                    'اسٹاک، کیش بک اور سرمایہ ویسے کا ویسا موجود ہے۔');
+                    'اسٹاک اور سرمایہ ویسے کا ویسا موجود ہے۔');
                 },
                 () => setImportingAccounts(false), { roundStarted: todayPKT(), reminded: {} });
             });
@@ -1797,7 +1806,7 @@
                   ? '⚠️ اس کھاتے کی موجودہ ' + existingCount + ' انٹریز میں سے ابتدائی بقایا اور پہلے درآمد شدہ انٹریز نئی انٹریز سے بدل جائیں گی؛ اوپر بتائی گئی آپ کی اپنی انٹریز محفوظ رہیں گی۔\n'
                   : 'اس کھاتے میں ابھی کوئی انٹری نہیں ہے، فائل کی انٹریز شامل ہو جائیں گی۔\n')
               : 'یہ کھاتہ موجود نہیں، نیا ' + kindUrdu + ' کھاتہ بن جائے گا۔\n') +
-            'باقی تمام کھاتے، اسٹاک، کیش بک اور سرمایہ ویسے کا ویسا محفوظ رہے گا۔\n' +
+            'باقی تمام کھاتے، اسٹاک اور سرمایہ ویسے کا ویسا محفوظ رہے گا۔\n' +
             'درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔\n' +
             'کیا آپ واقعی درآمد کرنا چاہتے ہیں؟',
             () => {
@@ -2107,7 +2116,7 @@
                 (q.keptEntries.length ? '، آپ کی محفوظ انٹریز ' + q.keptEntries.length : '')).join('\n') +
               '\n• سرور تصدیق: مکمل ✓\n\n' +
               'درآمد سے پہلے کا بیک اپ ڈاؤن لوڈ ہو چکا ہے، اسے محفوظ رکھیں۔\n' +
-              'باقی تمام کھاتے، اسٹاک، کیش بک اور سرمایہ ویسے کا ویسا موجود ہے۔');
+              'باقی تمام کھاتے، اسٹاک اور سرمایہ ویسے کا ویسا موجود ہے۔');
           } catch (err) {
             failBulk(err && err.message ? err.message : 'سرور سے ریکارڈ نہیں پڑھا جا سکا');
           }
@@ -2658,7 +2667,7 @@
             </div>
             <p style={{margin:'8px 0', fontSize:'13px'}}>
               ہر کھاتے کی ابتدائی بقایا اور پہلے درآمد شدہ انٹریز نئی انٹریز سے بدل جائیں گی؛ آپ کی اپنی انٹریز محفوظ رہیں گی۔
-              باقی کھاتے، اسٹاک، کیش بک اور سرمایہ ویسے کا ویسا محفوظ رہے گا۔
+              باقی کھاتے، اسٹاک اور سرمایہ ویسے کا ویسا محفوظ رہے گا۔
               درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔
             </p>
             <div style={{display:'flex', gap:'8px'}}>
@@ -2741,7 +2750,6 @@
                     <button className={`tab-btn ${activeTab==='drawings'?'active-tab':''}`} onClick={()=>goTab('drawings')}>نکاسی</button>
                     <button className={`tab-btn ${activeTab==='ledger'?'active-tab':''}`} onClick={()=>goTab('ledger')}>سپلائر</button>
                     <button className={`tab-btn ${activeTab==='customers'?'active-tab':''}`} onClick={()=>goTab('customers')}>کسٹمر</button>
-                    <button className={`tab-btn ${activeTab==='cash'?'active-tab':''}`} onClick={()=>goTab('cash')}>کیش بک</button>
                     <button className={`tab-btn ${['capital','stuck','settings','reminders'].includes(activeTab)?'active-tab':''}`} onClick={()=>setShowMore(!showMore)}>مزید ☰</button>
                     
                     {showMore && (
@@ -2786,8 +2794,7 @@
                           <h3 style={{margin:'0 0 4px', color:'#1e8449', fontSize:'20px'}}>📒 آج کا روزنامچہ</h3>
                           <div style={{fontSize:'14px'}}>آمد Rs {roznaToday.totalIn.toLocaleString()} — خرچ Rs {roznaToday.totalOut.toLocaleString()} — بقایا Rs {roznaToday.closing.toLocaleString()}</div>
                         </div>
-                        <div className="dg-summary two">
-                          <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('cash')}><div className="dg-label">موجودہ کیش</div><div className="dg-amt" style={{color:'#1d4ed8'}}>Rs {totalCash.toLocaleString()}</div><div className="dg-sub">کیش بک</div></div>
+                        <div className="dg-summary two" style={{gridTemplateColumns:'1fr'}}>
                           <div className="dg-cell" style={{cursor:'pointer'}} onClick={()=>goTab('drawings')}><div className="dg-label">اس ماہ کی نکاسی</div><div className="dg-amt amt-get">Rs {drawingsThisMonthTotal.toLocaleString()}</div><div className="dg-sub">سرمایہ سے نکاسی</div></div>
                         </div>
                         <div className="card">
@@ -2923,19 +2930,19 @@
                       <div className="card">
                          <div style={{border:'2px solid #3498db', borderRadius:'10px', padding:'12px', background:'#eaf4fd'}}>
                            <h3 style={{marginTop:0, color:'#1a5276'}}>📥 کھاتے درآمد کریں</h3>
-                           <p style={{fontSize:'13px'}}>پی ڈی ایف سے تیار کی گئی درآمد فائل منتخب کریں۔ موجودہ کسٹمر اور سپلائر کھاتے نئے کھاتوں سے بدل جائیں گے؛ اسٹاک، کیش بک اور سرمایہ محفوظ رہے گا۔ درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔</p>
+                           <p style={{fontSize:'13px'}}>پی ڈی ایف سے تیار کی گئی درآمد فائل منتخب کریں۔ موجودہ کسٹمر اور سپلائر کھاتے نئے کھاتوں سے بدل جائیں گے؛ اسٹاک اور سرمایہ محفوظ رہے گا۔ درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔</p>
                            <input id="khataImportFile" type="file" accept="*/*" style={{position:'absolute', opacity:0, width:'1px', height:'1px'}} onChange={handleImportAccountsFile} />
                            <label htmlFor="khataImportFile" className="btn btn-blue" style={{display:'block', width:'100%', boxSizing:'border-box', textAlign:'center', padding:'14px 12px', fontSize:'18px', opacity: importingAccounts ? 0.6 : 1, pointerEvents: importingAccounts ? 'none' : 'auto'}}>{importingAccounts ? 'درآمد ہو رہا ہے…' : '📥 کھاتے درآمد کریں — فائل منتخب کریں'}</label>
                          </div>
                          <div style={{border:'2px solid #27ae60', borderRadius:'10px', padding:'12px', background:'#eafaf1', marginTop:'12px'}}>
                            <h3 style={{marginTop:0, color:'#1e8449'}}>📥 ایک کھاتہ درآمد کریں</h3>
-                           <p style={{fontSize:'13px'}}>ایک سپلائر یا کسٹمر کے مکمل کھاتے والی درآمد فائل منتخب کریں (جیسے baba-nazir-ledger.json)۔ صرف اسی کھاتے کی انٹریز بدلیں گی؛ باقی تمام کھاتے، اسٹاک، کیش بک اور سرمایہ محفوظ رہے گا۔ درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔</p>
+                           <p style={{fontSize:'13px'}}>ایک سپلائر یا کسٹمر کے مکمل کھاتے والی درآمد فائل منتخب کریں (جیسے baba-nazir-ledger.json)۔ صرف اسی کھاتے کی انٹریز بدلیں گی؛ باقی تمام کھاتے، اسٹاک اور سرمایہ محفوظ رہے گا۔ درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔</p>
                            <input id="khataLedgerImportFile" type="file" accept="*/*" style={{position:'absolute', opacity:0, width:'1px', height:'1px'}} onChange={handleImportLedgerFile} />
                            <label htmlFor="khataLedgerImportFile" className="btn btn-green" style={{display:'block', width:'100%', boxSizing:'border-box', textAlign:'center', padding:'14px 12px', fontSize:'18px', opacity: (importingLedger || importingBulkLedger) ? 0.6 : 1, pointerEvents: (importingLedger || importingBulkLedger) ? 'none' : 'auto'}}>{importingLedger ? 'درآمد ہو رہا ہے…' : '📥 ایک کھاتہ درآمد کریں — فائل منتخب کریں'}</label>
                          </div>
                          <div style={{border:'2px solid #7c3aed', borderRadius:'10px', padding:'12px', background:'#f3efff', marginTop:'12px'}}>
                            <h3 style={{marginTop:0, color:'#5b21b6'}}>📥 تمام کھاتے ایک ساتھ درآمد کریں</h3>
-                           <p style={{fontSize:'13px'}}>ایک ہی فائل میں تمام سپلائر اور کسٹمر کھاتوں کی انٹریز ہوں تو وہ فائل یہاں منتخب کریں۔ پہلے ہر کھاتے کی تفصیل لسٹ میں نظر آئے گی، تصدیق کے بعد سب کھاتے ایک ساتھ درآمد ہوں گے؛ آپ کی اپنی انٹریز، باقی کھاتے، اسٹاک، کیش بک اور سرمایہ محفوظ رہے گا۔ درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔</p>
+                           <p style={{fontSize:'13px'}}>ایک ہی فائل میں تمام سپلائر اور کسٹمر کھاتوں کی انٹریز ہوں تو وہ فائل یہاں منتخب کریں۔ پہلے ہر کھاتے کی تفصیل لسٹ میں نظر آئے گی، تصدیق کے بعد سب کھاتے ایک ساتھ درآمد ہوں گے؛ آپ کی اپنی انٹریز، باقی کھاتے، اسٹاک اور سرمایہ محفوظ رہے گا۔ درآمد سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔</p>
                            <input id="khataBulkLedgerImportFile" type="file" accept="*/*" style={{position:'absolute', opacity:0, width:'1px', height:'1px'}} onChange={handleImportBulkLedgerFile} />
                            <label htmlFor="khataBulkLedgerImportFile" className="btn btn-purple" style={{display:'block', width:'100%', boxSizing:'border-box', textAlign:'center', padding:'14px 12px', fontSize:'18px', opacity: (importingBulkLedger || importingLedger) ? 0.6 : 1, pointerEvents: (importingBulkLedger || importingLedger) ? 'none' : 'auto'}}>{importingBulkLedger ? 'درآمد ہو رہا ہے…' : '📥 تمام کھاتے ایک ساتھ درآمد کریں — فائل منتخب کریں'}</label>
                            <p style={{fontSize:'13px', marginBottom:'4px'}}>یا Muse کی بھیجی ہوئی درآمد تحریر یہاں چسپاں کر کے درآمد کریں:</p>
@@ -2957,7 +2964,7 @@
                          <hr />
                          <div style={{border:'2px solid #e74c3c', borderRadius:'10px', padding:'12px', background:'#fdf2f2'}}>
                            <h3 style={{color:'#c0392b', marginTop:0}}>⚠️ خطرناک حصہ</h3>
-                           <p style={{fontSize:'13px'}}>تمام کسٹمر اور سپلائر کھاتے ان کی انٹریز سمیت ختم ہو جائیں گے۔ اسٹاک، کیش بک اور سرمایہ محفوظ رہے گا۔ ختم کرنے سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔ یہ عمل واپس نہیں ہو سکتا۔</p>
+                           <p style={{fontSize:'13px'}}>تمام کسٹمر اور سپلائر کھاتے ان کی انٹریز سمیت ختم ہو جائیں گے۔ اسٹاک اور سرمایہ محفوظ رہے گا۔ ختم کرنے سے پہلے پورے کھاتے کا بیک اپ خودکار ڈاؤن لوڈ ہوگا۔ یہ عمل واپس نہیں ہو سکتا۔</p>
                            <p style={{fontSize:'13px'}}>موجودہ کھاتے: کسٹمر {customers.length} (انٹریز {customerLedger.length}) — سپلائر {suppliers.length} (انٹریز {ledger.length})</p>
                            <button className="btn btn-red" style={{width:'100%', opacity: deletingAccounts ? 0.6 : 1}} disabled={deletingAccounts} onClick={deleteAllCustSupAccounts}>{deletingAccounts ? 'ختم ہو رہا ہے…' : '🗑 تمام کسٹمر اور سپلائر کھاتے ختم کریں'}</button>
                          </div>
@@ -2970,7 +2977,7 @@
                              <button className="btn btn-green" style={{width:'100%'}}>ابتدائی بقایا محفوظ کریں</button>
                          </form>
                          {roznaMchaOpening && <button className="btn btn-gray" style={{width:'100%', marginTop:'5px'}} onClick={()=>{ sync(storeProfile, suppliers, stock, ledger, stockHistory, customers, customerLedger, capitalAccounts, capitalLedger, cashLedger, null, null, reminderState, false, drawings, roznaMcha, null); showAlert('ابتدائی بقایا ختم ہو گیا — اب سلسلہ پہلی انٹری سے صفر سے شروع ہوگا۔'); }}>ابتدائی بقایا ختم کریں</button>}
-                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.19 (v1.19) — آف لائن</p>
+                         <p style={{textAlign:'center', color:'#6b7280', fontSize:'13px', margin:'14px 0 2px'}}>نیو قاری کھاتہ — ورژن 1.20 (v1.20) — آف لائن</p>
                       </div>
                     )}
 
@@ -2988,7 +2995,7 @@
                           <div className="dg-cell"><div className="dg-label">کل آمد</div><div className="dg-eng">Total In</div><div className="dg-amt amt-give">Rs {roznaDay.totalIn.toLocaleString()}</div></div>
                           <div className="dg-cell"><div className="dg-label">کل خرچ</div><div className="dg-eng">Total Out</div><div className="dg-amt amt-get">Rs {roznaDay.totalOut.toLocaleString()}</div></div>
                         </div>
-                        <p style={{fontSize:'13px', margin:'0 2px 10px', color:'#374151'}}>کسٹمر وصولی اور سپلائر ادائیگی کھاتوں سے خودکار آتی ہیں؛ بل انٹری نہیں آتی۔ کیش سیل اور دیگر خرچ یہاں درج کریں۔ نکاسی الگ ہے، روزنامچہ میں خودکار نہیں آتی۔{roznaMchaOpening ? ' ابتدائی بقایا: Rs ' + roznaMchaOpening.amount.toLocaleString() + ' از ' + roznaMchaOpening.date + (roznaDate < roznaMchaOpening.date ? ' — یہ دن اس تاریخ سے پہلے کا ہے، اس کا سلسلہ الگ ہے۔' : '') : ''}</p>
+                        <p style={{fontSize:'13px', margin:'0 2px 10px', color:'#374151'}}>کسٹمر وصولی اور سپلائر ادائیگی کھاتوں سے خودکار آتی ہیں؛ بل اور رعایت انٹری نہیں آتی۔ کیش سیل اور دیگر خرچ یہاں درج کریں۔ نکاسی الگ ہے، روزنامچہ میں خودکار نہیں آتی۔{roznaMchaOpening ? ' ابتدائی بقایا: Rs ' + roznaMchaOpening.amount.toLocaleString() + ' از ' + roznaMchaOpening.date + (roznaDate < roznaMchaOpening.date ? ' — یہ دن اس تاریخ سے پہلے کا ہے، اس کا سلسلہ الگ ہے۔' : '') : ''}</p>
                         <div style={{display:'flex', gap:'5px', marginBottom:'10px'}} className="no-print">
                             <button className="btn btn-green" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'cashSale'})}>+ کیش سیل</button>
                             <button className="btn btn-red" style={{flex:1}} onClick={()=>setModal({type:'roznaEntry', kind:'otherExpense'})}>+ دیگر خرچ</button>
@@ -3036,7 +3043,7 @@
                           <div className="dg-cell"><div className="dg-label">کل نکاسی</div><div className="dg-eng">Total Drawings</div><div className="dg-amt amt-get">Rs {drawingsTotal.toLocaleString()}</div></div>
                           <div className="dg-cell"><div className="dg-label">انٹریاں</div><div className="dg-eng">Entries</div><div className="dg-amt">{drawings.length}</div></div>
                         </div>
-                        <p style={{fontSize:'13px', margin:'0 2px 10px', color:'#374151'}}>دکان کے نقد سرمایہ میں سے نکالی گئی رقم کا ریکارڈ۔ یہ کیش بک سے الگ ہے، کیش بک میں خودکار انٹری نہیں ہوتی۔</p>
+                        <p style={{fontSize:'13px', margin:'0 2px 10px', color:'#374151'}}>دکان کے نقد سرمایہ میں سے نکالی گئی رقم کا ریکارڈ۔ یہ روزنامچہ سے الگ ہے، روزنامچہ میں خودکار انٹری نہیں ہوتی۔</p>
                         <div style={{display:'flex', gap:'5px', marginBottom:'10px'}} className="no-print">
                             <button className="btn btn-red" style={{flex:1}} onClick={()=>setModal({type:'drawingEntry'})}>+ نکاسی درج کریں</button>
                             <button className="btn btn-purple" style={{flex:1}} onClick={pdfDrawingsList}>📄 PDF لسٹ</button>
@@ -3178,7 +3185,8 @@
                       </div>
                     )}
 
-                    {activeTab === 'cash' && (
+                    {/* v1.20: Cash Book hidden at Farmanullah's direction; only RoznaMcha is visible. cashLedger data/state/save-load retained below, unreachable. */}
+                    {false && activeTab === 'cash' && (
                       <div>
                         <div className="total-banner">موجودہ کیش: <span style={{color: totalCash >= 0 ? '#159947' : '#d92323'}}>{totalCash.toLocaleString()} Rs</span></div>
                         
